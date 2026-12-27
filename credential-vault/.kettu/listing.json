@@ -1,0 +1,26 @@
+{
+  "language": "zh-CN",
+  "name": "安全凭证存储库",
+  "description": "安全托管登录信息与 API 密钥，AI 不可见明文",
+  "tags": ["credentials", "vault", "security", "api-key"],
+  "examples": {
+    "zh-CN": [
+      "帮我登录 bots.qq.com 查看应用配置",
+      "用凭证库里的 API Key 测试一下管理端接口连通性"
+    ],
+    "en": [
+      "Sign in to bots.qq.com using my saved login",
+      "Call the admin API using the key stored in Credential Vault"
+    ]
+  },
+  "locales": {
+    "zh-CN": {
+      "name": "安全凭证存储库",
+      "description": "安全托管登录信息与 API 密钥，AI 不可见明文"
+    },
+    "en": {
+      "name": "Credential Vault",
+      "description": "Encrypted vault for logins and API keys, hidden from AI"
+    }
+  }
+}
