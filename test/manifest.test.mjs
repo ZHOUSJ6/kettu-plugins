@@ -32,8 +32,15 @@ const ICONS = new Set(
 const read = (name) => JSON.parse(readFileSync(path.join(ROOT, name, 'plugin.json'), 'utf8'))
 const entryOf = (name) => read(name).extensions['sh.kettu']
 
-const PERMISSION =
-  /^(?:sessions\.summary|sessions\.content|sessions\.start|sessions\.control|tools|prompt\.attach|requests\.check|requests\.answer|bots\.bridge|network\.custom|kettu\.connector|remote\.hosts|remote\.stream|remote\.forward|projects\.paths|desktop\.control|usage\.read|models\.ask|providers\.read|files\.read|files\.write|git\.read|git\.write|workspace\.read|process\.run|system\.open|system\.notify|background|extensions\.register|network:\*|network:(?:\*\.)?(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63})$/
+const permissions = new Set(
+  JSON.parse(readFileSync(path.join(ROOT, 'test-support/plugin-api/capabilities.json'), 'utf8'))
+    .permissions.map(({ permission }) => permission),
+)
+function validPermission(value) {
+  if (!value.startsWith('network:') || value === 'network:*') return permissions.has(value)
+  const match = /^network:(\*\.)?(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/.exec(value)
+  return match && permissions.has(match[1] ? 'network:*.<domain>' : 'network:<domain>')
+}
 const SETTING_TYPES = new Set(['boolean', 'string', 'text', 'number', 'select', 'secret', 'url'])
 const REQUIRED_SETTING_TYPES = new Set(['string', 'secret', 'url'])
 const ALLOWED_CATEGORIES = new Set(['bots', 'development', 'notifications', 'desktop-ui', 'productivity', 'automation'])
@@ -77,7 +84,7 @@ for (const name of PLUGINS) {
       assert.match(entry.kettu, /^>=\d+\.\d+\.\d+\s*\|\|\s*0\.0\.0$/, `${name} kettu version range`)
     }
     assert.ok(ALLOWED_CATEGORIES.has(entry.category), `${name} category ${entry.category}`)
-    assert.ok(entry.permissions.every((p) => PERMISSION.test(p)), entry.permissions.join())
+    assert.ok(entry.permissions.every(validPermission), entry.permissions.join())
     assert.equal(new Set(entry.permissions).size, entry.permissions.length, `${name} duplicate permissions`)
 
     const wildcards = entry.permissions
@@ -132,6 +139,10 @@ for (const name of PLUGINS) {
     }
 
     for (const view of entry.views ?? []) {
+      if (view.kind === 'custom') {
+        assert.ok(statSync(path.join(ROOT, name, view.entry)).isFile(), view.entry)
+        assert.ok(entry.views.some((v) => v.id === view.fallback && v.kind !== 'custom'), view.fallback)
+      }
       if (view.pane !== undefined) assert.equal(typeof view.pane, 'boolean', `view ${view.id} pane`)
       if (view.page !== undefined) assert.equal(typeof view.page, 'boolean', `view ${view.id} page`)
       assert.ok(!(view.pane && view.page), `view ${view.id} cannot be both pane and page`)

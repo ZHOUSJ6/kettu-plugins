@@ -1,0 +1,351 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "credential-vault",
+  "version": "1.0.0",
+  "description": "Encrypted vault for logins and API keys, hidden from AI",
+  "keywords": [
+    "credentials",
+    "vault",
+    "login",
+    "api-key"
+  ],
+  "license": "MIT",
+  "extensions": {
+    "sh.kettu": {
+      "format": 1,
+      "api": 1,
+      "kettu": ">=0.1.99 || 0.0.0",
+      "category": "productivity",
+      "script": "./sh.kettu/main.js",
+      "title": {
+        "en": "Credential Vault",
+        "zh-CN": "安全凭证存储库"
+      },
+      "description": {
+        "en": "Use saved logins and API keys without showing them to AI",
+        "zh-CN": "安全托管登录信息与 API 密钥，AI 不可见明文"
+      },
+      "permissions": [
+        "tools",
+        "browser.control",
+        "network:*"
+      ],
+      "settings": [
+        {
+          "key": "master_key",
+          "type": "secret",
+          "required": true,
+          "title": {
+            "en": "Master key",
+            "zh-CN": "主密钥"
+          },
+          "description": {
+            "en": "Use a long random key. Keep a backup to unlock this vault.",
+            "zh-CN": "请使用长随机密钥并妥善备份，丢失后无法恢复凭证。"
+          }
+        },
+        {
+          "key": "default_policy",
+          "type": "select",
+          "default": "ask_first",
+          "title": {
+            "en": "Default approval policy",
+            "zh-CN": "默认审批策略"
+          },
+          "options": [
+            {
+              "value": "ask_first",
+              "title": {
+                "en": "Ask every time",
+                "zh-CN": "每次询问"
+              }
+            },
+            {
+              "value": "auto",
+              "title": {
+                "en": "Allow automatically",
+                "zh-CN": "自动允许"
+              }
+            }
+          ]
+        },
+        {
+          "key": "approval_ttl_minutes",
+          "type": "number",
+          "default": 5,
+          "min": 1,
+          "max": 30,
+          "title": {
+            "en": "Approval lifetime (minutes)",
+            "zh-CN": "审批有效期（分钟）"
+          }
+        }
+      ],
+      "views": [
+        {
+          "id": "vault",
+          "kind": "custom",
+          "title": {
+            "en": "Credential Vault",
+            "zh-CN": "安全凭证存储库"
+          },
+          "entry": "./sh.kettu/ui/index.html",
+          "fallback": "vault-fallback"
+        },
+        {
+          "id": "vault-fallback",
+          "kind": "page",
+          "title": {
+            "en": "Credential Vault",
+            "zh-CN": "安全凭证存储库"
+          }
+        },
+        {
+          "id": "vault-detail",
+          "kind": "detail",
+          "title": {
+            "en": "Credential details",
+            "zh-CN": "凭证详情"
+          }
+        },
+        {
+          "id": "vault-card",
+          "kind": "page",
+          "title": {
+            "en": "Credential Vault",
+            "zh-CN": "安全凭证存储库"
+          }
+        },
+        {
+          "id": "vault-pane",
+          "kind": "custom",
+          "pane": true,
+          "icon": "lock",
+          "title": {
+            "en": "Credential Vault",
+            "zh-CN": "安全凭证存储库"
+          },
+          "entry": "./sh.kettu/ui/index.html",
+          "fallback": "vault-fallback"
+        }
+      ],
+      "slots": [
+        {
+          "slot": "sidebar.page",
+          "id": "vault",
+          "view": "vault",
+          "icon": "lock",
+          "title": {
+            "en": "Credential Vault",
+            "zh-CN": "安全凭证存储库"
+          }
+        },
+        {
+          "slot": "browser.action",
+          "id": "fill-browser",
+          "icon": "lock",
+          "title": {
+            "en": "Fill login",
+            "zh-CN": "填充登录信息"
+          }
+        },
+        {
+          "slot": "search.source",
+          "id": "search-vault",
+          "icon": "lock",
+          "title": {
+            "en": "Search credentials",
+            "zh-CN": "搜索凭证"
+          }
+        },
+        {
+          "slot": "thread.tool-card",
+          "id": "vault-tool-card",
+          "view": "vault-card",
+          "icon": "lock",
+          "title": {
+            "en": "Credential Vault card",
+            "zh-CN": "凭证库交互卡片"
+          },
+          "when": {
+            "tools": [
+              "request_credential",
+              "browser_fill_login",
+              "http_request"
+            ]
+          }
+        },
+        {
+          "slot": "statusbar.item",
+          "id": "vault-status",
+          "icon": "lock",
+          "title": {
+            "en": "Credential Vault",
+            "zh-CN": "安全凭证存储库"
+          },
+          "view": "vault-pane"
+        }
+      ],
+      "tools": [
+        {
+          "name": "list_credentials",
+          "description": "Find credentials without secrets. 搜索凭证，不返回密码或密钥。",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "query": {
+                "type": "string",
+                "description": "Search / 搜索词"
+              },
+              "host": {
+                "type": "string",
+                "description": "Hostname / 域名"
+              },
+              "kind": {
+                "type": "string",
+                "description": "login or api / 登录或密钥"
+              }
+            },
+            "required": [],
+            "additionalProperties": false
+          }
+        },
+        {
+          "name": "browser_fill_login",
+          "description": "Fill the current page. Retry with approval_id after UI approval. 填充当前页面，界面批准后用审批编号重试。",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "credential_id": {
+                "type": "string",
+                "description": "Credential ID / 凭证编号"
+              },
+              "approval_id": {
+                "type": "string",
+                "description": "Retry with the approved request_id / 批准后用申请编号重试"
+              },
+              "username_ref": {
+                "type": "string",
+                "description": "Account field / 账号框"
+              },
+              "password_ref": {
+                "type": "string",
+                "description": "Password field / 密码框"
+              },
+              "submit": {
+                "type": "boolean",
+                "description": "Submit form / 提交表单"
+              }
+            },
+            "required": [
+              "credential_id"
+            ],
+            "additionalProperties": false
+          }
+        },
+        {
+          "name": "http_request",
+          "description": "Send an authenticated request without following redirects. Retry after UI approval. 代发鉴权请求，不跟随跳转，界面批准后重试。",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "credential_id": {
+                "type": "string",
+                "description": "Credential ID / 凭证编号"
+              },
+              "approval_id": {
+                "type": "string",
+                "description": "Retry with the approved request_id / 批准后用申请编号重试"
+              },
+              "url": {
+                "type": "string",
+                "description": "Target URL / 目标地址"
+              },
+              "method": {
+                "type": "string",
+                "description": "HTTP method / 请求方法"
+              },
+              "headers_json": {
+                "type": "string",
+                "description": "JSON headers / 请求头 JSON"
+              },
+              "body": {
+                "type": "string",
+                "description": "Request body / 请求正文"
+              },
+              "timeout_ms": {
+                "type": "integer",
+                "description": "Timeout in ms / 超时毫秒数"
+              }
+            },
+            "required": [
+              "credential_id",
+              "url"
+            ],
+            "additionalProperties": false
+          }
+        },
+        {
+          "name": "request_credential",
+          "description": "Ask the user to enter a new credential in Credential Vault with kind, title and allowed_hosts, or check status by request_id. Never ask for passwords or API keys in chat. 提供类型、名称和允许域名，在安全凭证存储库发起录入请求，或用 request_id 查询状态。绝不要在对话中索要密码或 API 密钥。",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "request_id": {
+                "type": "string",
+                "description": "Check an existing request / 查询已有录入请求"
+              },
+              "kind": {
+                "type": "string",
+                "description": "Credential type / 凭证类型",
+                "enum": [
+                  "login",
+                  "api"
+                ]
+              },
+              "title": {
+                "type": "string",
+                "description": "Suggested name / 建议名称"
+              },
+              "allowed_hosts": {
+                "type": "string",
+                "description": "Comma-separated allowed hosts / 逗号分隔的允许域名，如 bots.qq.com,*.example.com"
+              },
+              "username": {
+                "type": "string",
+                "description": "Suggested account / 建议账号"
+              },
+              "auth_scheme": {
+                "type": "string",
+                "description": "API authentication method / API 鉴权方式",
+                "enum": [
+                  "bearer",
+                  "header",
+                  "basic",
+                  "query"
+                ]
+              },
+              "header_name": {
+                "type": "string",
+                "description": "Header name / 请求头名称"
+              },
+              "header_prefix": {
+                "type": "string",
+                "description": "Optional header prefix / 可选请求头前缀"
+              },
+              "query_param": {
+                "type": "string",
+                "description": "Query parameter name / 查询参数名"
+              },
+              "reason": {
+                "type": "string",
+                "description": "Purpose / 申请用途"
+              }
+            },
+            "additionalProperties": false
+          }
+        }
+      ]
+    }
+  }
+}

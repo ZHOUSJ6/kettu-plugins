@@ -1,0 +1,596 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { createHmac, createDecipheriv } from 'node:crypto'
+import { runInNewContext } from 'node:vm'
+import { load } from '../test-support/load.mjs'
+
+const master = 'test-master-only'
+const secret = '测试🦊 a+&?/"'
+const host = 'bots.qq.com'
+const url = 'https://' + host + '/path'
+const login = { kind: 'login', title: 'Bot', username: 'user@example.org', policy: 'auto',
+  allowedHosts: ['https://BOTS.QQ.COM:443/path', '*.example.com'] }
+const api = { ...login, kind: 'api', authScheme: 'bearer', headerName: 'X-Token',
+  headerPrefix: 'Key ', queryParam: 'access' }
+const page = { view: 'vault', frame: 'page1', params: {}, locale: 'zh-CN' }
+const ui = (p, message) => p.emit('ui.message', { ...page, message })
+const state = p => p.posted.findLast(m => m.message.type === 'state').message
+const vault = options => load('credential-vault', { secrets: { master_key: master },
+  fetch: () => ({ body: 'done' }), ...options })
+async function add(p, credential = login) {
+  await ui(p, { type: 'save', credential, secret })
+  return state(p).credentials.at(-1).id
+}
+const request = (p, id, fields = {}, context) => p.tool('http_request', { credential_id: id, url, ...fields }, context)
+const approve = (p, id, decision = 'allow') => ui(p, { type: 'approve', id, decision })
+const b64 = value => Buffer.from(value).toString('base64')
+
+test('加密落盘、独立随机数、Node ChaCha20 互通，列表无密文，明文仅发往请求页', async () => {
+  const p = vault()
+  await Promise.all([add(p), add(p, api)])
+  const [a,b] = state(p).credentials
+  assert.equal(state(p).credentials.length, 2)
+  const e = p.storage.get('vault_sec:' + a.id)
+  const other = p.storage.get('vault_sec:' + b.id)
+  assert.equal(e.salt.length, 32)
+  assert.equal(e.nonce.length, 24)
+  for (const key of ['salt','nonce','ct','mac']) assert.notEqual(e[key], other[key])
+  const key = createHmac('sha256', master).update('enc:' + e.salt + ':' + e.nonce).digest()
+  const decipher = createDecipheriv('chacha20', key, Buffer.from('01000000' + e.nonce, 'hex'))
+  assert.equal(decipher.update(Buffer.from(e.ct, 'hex')).toString(), secret)
+  const list = await p.tool('list_credentials', { kind: 'login', host, query: 'bot' })
+  assert.equal(list.credentials.length, 1)
+  assert.equal(list.credentials[0].username, 'u***')
+  const visible = JSON.stringify([p.posted, list])
+  for (const s of [e.ct, e.mac, e.salt, other.ct, other.mac, 'vault_sec:']) assert.ok(!visible.includes(s))
+  for (const s of [master, secret]) assert.ok(!JSON.stringify([[...p.storage], p.logs, p.posted, list]).includes(JSON.stringify(s)))
+  await ui(p, { type: 'reveal', id: a.id })
+  assert.equal(p.posted.at(-1).frame, page.frame)
+  assert.deepEqual(p.posted.at(-1).message, { type: 'secret', id: a.id, secret })
+  await ui(p, { type: 'save', credential: { ...a, title: 'Renamed' } })
+  assert.deepEqual(p.storage.get('vault_sec:' + a.id), e)
+})
+
+test('拒绝篡改密文或互换凭证信封', async () => {
+  const p = vault()
+  const a = await add(p, api)
+  const b = await add(p, api)
+  const key = 'vault_sec:' + a
+  const e = p.storage.get(key)
+  for (const altered of [{ ...e, ct: e.ct + 'ff' }, p.storage.get('vault_sec:' + b)]) {
+    p.storage.set(key, altered)
+    await assert.rejects(request(p, a), /凭证校验失败/)
+  }
+  assert.equal(p.requests.length, 0)
+})
+
+test('主密钥未设置、错误保护、显式重置及设置刷新', async () => {
+  const p = vault({ secrets: {} })
+  await ui(p, { type: 'init' })
+  assert.equal(state(p).status, 'needs_setup')
+  p.setSecret('master_key', master)
+  const id = await add(p)
+  const saved = structuredClone([...p.storage])
+  p.setSecret('master_key', 'wrong')
+  await p.emit('settings.changed', { key: 'master_key', secret: true, value: null })
+  assert.equal(state(p).status, 'key_mismatch')
+  assert.equal((await p.tool('list_credentials', {})).status, 'key_mismatch')
+  await ui(p, { type: 'delete', id })
+  await ui(p, { type: 'reset' })
+  assert.deepEqual([...p.storage], saved)
+  await ui(p, { type: 'reset', confirmed: true })
+  assert.equal(state(p).status, 'ready')
+  assert.deepEqual(state(p).credentials, [])
+  assert.deepEqual([...p.storage.keys()], ['vault_meta'])
+})
+
+test('白名单精确匹配与通配子域，拒绝伪造地址和跳转', async () => {
+  const p = vault({ fetch: () => ({ status: 302, headers: { location: 'https://evil.org' } }) })
+  const id = await add(p, api)
+  for (const url of ['https://bots.qq.com.evil.org', 'https://badexample.com', 'https://example.com',
+    'https://a.bots.qq.com', 'https://a@bots.qq.com', 'https://a:b@bots.qq.com',
+    'https://evil.org\\@bots.qq.com', 'https://bots.qq.com@evil.org', 'file://bots.qq.com', 'ftp://bots.qq.com']) {
+    assert.ok(['host_denied','invalid_url'].includes((await request(p, id, { url })).status))
+  }
+  assert.equal(p.requests.length, 0)
+  for (const target of [url, 'http://a.example.com', 'https://a.b.example.com']) {
+    assert.equal((await request(p, id, { url: target })).statusCode, 302)
+  }
+  assert.equal(p.requests.length, 3)
+  assert.ok(p.requests.every(r => !r.url.includes('evil.org')))
+})
+
+test('审批只能由界面通过，绑定域名和凭证，并发重试只能成功一次', async () => {
+  const p = vault()
+  const ask = { ...api, policy: 'ask_first' }
+  const id = await add(p, ask)
+  const other = await add(p, ask)
+  const first = await request(p, id, {}, { session: 'session1' })
+  assert.equal(first.status, 'approval_required')
+  assert.equal(first.expiresAt - p.clock.now, 300000)
+  assert.equal(p.badges.get('vault'), 1)
+  assert.equal(p.opened.at(-1).view, 'vault-pane')
+  assert.deepEqual(p.opened.at(-1).params, { approval: first.request_id })
+  assert.deepEqual(p.items.get('vault-status').open, { view: 'vault-pane', params: { approval: first.request_id } })
+  assert.ok(p.refreshes.length)
+  assert.equal(p.toolCalls[0].name, 'post_inbox')
+  assert.equal(p.toolCalls[0].input.renderKind, 'approval')
+  assert.equal(p.toolCalls[0].options.session, 'session1')
+  const args = { approval_id: first.request_id }
+  assert.equal((await request(p, id, { approval_id: 'fake' })).status, 'approval_invalid')
+  assert.equal((await request(p, id, args)).status, 'approval_invalid')
+  await approve(p, first.request_id)
+  assert.ok(!p.badges.has('vault'))
+  assert.equal((await request(p, other, args)).status, 'approval_invalid')
+  assert.equal((await request(p, id, { ...args, url: 'https://a.example.com' })).status, 'approval_invalid')
+  assert.equal(p.requests.length, 0)
+  const results = await Promise.all([request(p,id,args), request(p,id,args)])
+  assert.deepEqual(results.map(r => r.status).sort(), ['approval_invalid','ok'])
+  assert.equal(p.requests.length, 1)
+  assert.equal((await request(p,id,args)).status, 'approval_invalid')
+})
+
+test('提醒失败仍可审批，拒绝、过期与自动允许', async () => {
+  const p = vault({ settings: { approval_ttl_minutes: 1 }, toolsCall: () => { throw Error('offline') } })
+  const id = await add(p, { ...api, policy: 'ask_first' })
+  const first = await request(p,id,{}, { session: 's' })
+  assert.equal(first.notified, false)
+  await approve(p,first.request_id,'deny')
+  assert.equal((await request(p,id,{ approval_id:first.request_id })).status, 'approval_invalid')
+  const second = await request(p,id)
+  await p.advance(60001)
+  assert.equal(state(p).pending.length, 0)
+  assert.equal((await request(p,id,{ approval_id:second.request_id })).status, 'approval_invalid')
+  const third = await request(p,id)
+  await approve(p,third.request_id,'auto')
+  assert.equal(state(p).credentials[0].policy,'auto')
+  assert.equal((await request(p,id,{ approval_id:third.request_id })).status,'ok')
+  assert.equal((await request(p,id,{ approval_id:third.request_id })).status,'approval_invalid')
+  assert.equal((await request(p,id)).status,'ok')
+  assert.equal(p.toolCalls.length, 1)
+})
+
+for (const authScheme of ['bearer','basic','header','query']) {
+  test('鉴权、响应及审计脱敏 ' + authScheme, async () => {
+    const basic = b64(api.username + ':' + secret)
+    const echoes = [secret, encodeURIComponent(secret), b64(secret)]
+    if (authScheme === 'basic') echoes.push(basic)
+    const echo = echoes.join('|')
+    const p = vault({ fetch: () => ({ body: echo, headers: { echo } }) })
+    const id = await add(p, { ...api, authScheme })
+    const result = await request(p,id,{ method: 'POST', headers_json: '{"X-Other":"yes"}',
+      body: 'test', timeout_ms: 5000, url: url + '?a=1#fragment' })
+    const sent = p.requests[0]
+    assert.equal(sent.headers['x-other'], 'yes')
+    assert.equal(sent.raw, 'test')
+    assert.equal(sent.timeoutMs, 5000)
+    if (authScheme === 'bearer') assert.equal(sent.headers.authorization, 'Bearer ' + secret)
+    if (authScheme === 'basic') assert.equal(sent.headers.authorization, 'Basic ' + basic)
+    if (authScheme === 'header') assert.equal(sent.headers['x-token'], 'Key ' + secret)
+    if (authScheme === 'query') assert.equal(sent.url, url + '?a=1&access=' + encodeURIComponent(secret))
+    assert.equal(result.body, echoes.map(() => '[REDACTED]').join('|'))
+    assert.equal(result.headers.echo, result.body)
+    assert.equal(state(p).audit[0].targetHost, host)
+    for (const value of echoes) assert.ok(!JSON.stringify([p.logs,p.posted,result,[...p.storage]]).includes(JSON.stringify(value).slice(1,-1)))
+  })
+}
+
+function browser() {
+  class Input {
+    events = []
+    isConnected = true
+    constructor(type, form) { this.type = type; this.form = form }
+    getClientRects() { return [{}] }
+    set value(text) { this.text = text }
+    dispatchEvent(event) { this.events.push(event.type) }
+  }
+  const form = { submitted: false, requestSubmit() { this.submitted = true } }
+  const user = new Input('email',form)
+  const pass = new Input('password',form)
+  const location = { hostname: host, href: url, protocol: 'https:' }
+  const sandbox = { HTMLInputElement: Input, Event, location,
+    document: { title: 'Login', querySelectorAll: () => [user,pass] },
+    getComputedStyle: () => ({ visibility: 'visible' }) }
+  const p = vault({ toolsCall({ name, input }) {
+    if (name !== 'browser_evaluate') return {}
+    const fn = runInNewContext('(' + input.function + ')', sandbox)
+    return { data: { value: JSON.stringify(fn.call(input.ref === 'pass' ? pass : user)) } }
+  } })
+  return { p, user, pass, form, location }
+}
+
+test('浏览器拒绝越权及非密码框，引用填写需审批并按要求提交', async () => {
+  const { p, location } = browser()
+  const id = await add(p, { ...login, policy: 'ask_first' })
+  const args = { credential_id:id, username_ref:'user', password_ref:'pass', submit:true }
+  location.hostname = 'badexample.com'
+  location.href = 'https://badexample.com'
+  assert.equal((await p.tool('browser_fill_login',args)).status, 'host_denied')
+  location.hostname = 'a.example.com'
+  location.href = 'https://a.example.com'
+  const first = await p.tool('browser_fill_login',args)
+  assert.equal(first.status,'approval_required')
+  assert.ok(!p.toolCalls.some(c => c.name === 'browser_type'))
+  await approve(p,first.request_id,'auto')
+  const result = await p.tool('browser_fill_login',{ ...args, approval_id:first.request_id })
+  assert.equal(result.status,'ok')
+  assert.deepEqual(p.toolCalls.filter(c => c.name === 'browser_type').map(c => c.input), [
+    { ref:'user', text:login.username, submit:false }, { ref:'pass', text:secret, submit:true }
+  ])
+  const wrong = await p.tool('browser_fill_login',{ credential_id:id, password_ref:'user' })
+  assert.equal(wrong.status,'fill_failed')
+  assert.equal(p.toolCalls.filter(c => c.name === 'browser_type').length, 2)
+})
+
+test('无引用时执行注入脚本，触发表单事件和提交', async () => {
+  const { p, user, pass, form } = browser()
+  const id = await add(p)
+  const result = await p.tool('browser_fill_login',{ credential_id:id, submit:true })
+  assert.deepEqual(result,{ status:'ok', host })
+  assert.equal(user.text,login.username)
+  assert.equal(pass.text,secret)
+  assert.deepEqual(pass.events,['input','change'])
+  assert.deepEqual(user.events,['input','change'])
+  assert.equal(form.submitted,true)
+  assert.equal(p.toolCalls.length,2)
+  assert.ok(p.toolCalls.every(c => c.name === 'browser_evaluate'))
+  assert.deepEqual(p.logs,[])
+})
+
+test('浏览器按钮零个、唯一与多个匹配，全局搜索和详情填表', async () => {
+  const { p,pass } = browser()
+  const click = () => p.hook('slot.run',{ id:'fill-browser',slot:'browser.action',page:{url,title:'Login'},locale:'zh-CN' })
+  assert.deepEqual((await click()).open, { view:'vault-pane',params:{host} })
+  const id = await add(p,{ ...login,policy:'ask_first' })
+  assert.equal((await click()).notice,'已填写登录信息')
+  assert.equal(pass.text,secret)
+  const rows = await p.hook('slot.search',{ id:'search-vault',query:'user@',locale:'en' })
+  assert.deepEqual(rows[0].open,{view:'vault',params:{id}})
+  assert.equal(rows[0].username,undefined)
+  await ui(p,{ type:'fill',id })
+  assert.deepEqual(p.posted.at(-1).message,{type:'filled',status:'ok'})
+  await add(p)
+  assert.deepEqual((await click()).open, { view:'vault-pane',params:{host} })
+})
+
+test('降级视图审批、详情策略和删除', async () => {
+  const p = vault()
+  const id = await add(p,{ ...api,policy:'ask_first' })
+  const first = await request(p,id)
+  const fallback = { view:'vault-fallback',params:{},locale:'zh-CN' }
+  const data = await p.hook('view.data',fallback)
+  const pending = data.blocks[0].rows[0]
+  assert.equal(pending.id,first.request_id)
+  assert.deepEqual(pending.actions.map(a => a.id),['allow','auto','deny'])
+  await p.hook('view.action',{ ...fallback,row:pending.id,action:'allow' })
+  assert.equal((await request(p,id,{approval_id:pending.id})).status,'ok')
+  const detail = { ...data.blocks[1].rows[0].actions[0].open,locale:'zh-CN' }
+  assert.equal((await p.hook('view.data',detail)).title,api.title)
+  await p.hook('view.action',{ ...detail,action:'policy' })
+  assert.equal(state(p).credentials[0].policy,'auto')
+  await p.hook('view.action',{ ...detail,action:'delete' })
+  assert.equal(state(p).credentials.length,0)
+  assert.ok(!p.storage.has('vault_sec:' + id))
+})
+
+const suggestion = { kind: 'api', title: ' Bot ', allowed_hosts: 'BOTS.QQ.COM, *.example.com\nbots.qq.com',
+  username: ' test ', auth_scheme: 'header', header_name: 'X-Token', header_prefix: 'Key ', reason: ' sync ' }
+const intake = (p, args = suggestion, context) => p.tool('request_credential', args, context)
+const lookup = (p, request_id) => intake(p, { request_id })
+
+test('录入申请与审批合并计数，保存采用用户选择，回查仅提供编号', async () => {
+  const p = vault()
+  const id = await add(p, { ...api, policy: 'ask_first' })
+  await request(p, id)
+  const result = await intake(p, suggestion, { session: 'bot' })
+  const { request_id, expiresAt } = result
+  assert.deepEqual(result, { status: 'input_required', request_id, expiresAt, notified: true })
+  assert.equal(expiresAt, p.clock.now + 600000)
+  assert.equal(p.badges.get('vault'), 2)
+  assert.equal(p.opened.length, 2)
+  assert.equal(p.opened.at(-1).view, 'vault-pane')
+  assert.deepEqual(p.opened.at(-1).params, { intake: request_id })
+  assert.deepEqual(p.items.get('vault-status').open, { view: 'vault-pane', params: { intake: request_id } })
+  const inbox = p.toolCalls.at(-1)
+  assert.equal(inbox.name, 'post_inbox')
+  assert.equal(inbox.options.session, 'bot')
+  assert.equal(inbox.input.kind, 'hand_off')
+  assert.equal(inbox.input.renderKind, 'approval')
+  assert.equal(inbox.input.facts[1].value, 'bots.qq.com, *.example.com')
+  assert.deepEqual(state(p).intakeRequests, [{
+    id: request_id, kind: 'api', title: 'Bot', allowedHosts: [host, '*.example.com'], username: 'test',
+    authScheme: 'header', headerName: 'X-Token', headerPrefix: 'Key ', queryParam: '', reason: 'sync',
+    status: 'pending', credentialId: null, createdAt: p.clock.now, expiresAt
+  }])
+  assert.deepEqual(await lookup(p, request_id), { status: 'pending', request_id, expiresAt })
+  const credential = { ...api, title: 'User choice', allowedHosts: ['chosen.org'], policy: 'auto' }
+  await ui(p, { type: 'save', intakeId: request_id, credential, secret })
+  const saved = state(p).credentials.at(-1)
+  assert.deepEqual(saved.allowedHosts, credential.allowedHosts)
+  assert.equal(saved.policy, credential.policy)
+  assert.equal(saved.authScheme, 'bearer')
+  assert.equal(saved.title, credential.title)
+  assert.equal(p.badges.get('vault'), 1)
+  assert.deepEqual(state(p).intakeRequests, [])
+  assert.deepEqual(await lookup(p, request_id), { status: 'fulfilled', request_id, credential_id: saved.id })
+  const messages = JSON.stringify([p.posted, p.storage.get('vault_intake'), p.logs])
+  assert.ok(!messages.includes(p.storage.get('vault_sec:' + saved.id).ct))
+  assert.ok(!messages.includes(JSON.stringify(secret)))
+  await ui(p, { type: 'decline_intake', id: request_id })
+  assert.equal((await lookup(p, request_id)).status, 'fulfilled')
+})
+
+test('通知失败不阻断录入，界面拒绝后保留一小时', async () => {
+  const p = vault({ toolsCall: () => { throw Error('offline') } })
+  const { request_id, notified } = await intake(p, suggestion, { session: 'bot' })
+  assert.equal(notified, false)
+  await p.advance(1000)
+  await ui(p, { type: 'decline_intake', id: request_id })
+  assert.ok(!p.badges.has('vault'))
+  await p.advance(3599999)
+  assert.deepEqual(await lookup(p, request_id), { status: 'declined', request_id })
+  await p.advance(1)
+  assert.deepEqual(await lookup(p, request_id), { status: 'not_found', request_id })
+})
+
+test('审批先到期，录入到期清除角标，过期一小时后移除', async () => {
+  const p = vault()
+  await request(p, await add(p, { ...api, policy: 'ask_first' }))
+  const { request_id, notified } = await intake(p)
+  assert.equal(notified, false)
+  assert.equal(p.toolCalls.length, 0)
+  await p.advance(300000)
+  assert.equal(p.badges.get('vault'), 1)
+  await p.advance(300000)
+  assert.ok(!p.badges.has('vault'))
+  assert.deepEqual(state(p).intakeRequests, [])
+  assert.deepEqual(await lookup(p, request_id), { status: 'expired', request_id })
+  await p.advance(3600000)
+  assert.equal((await lookup(p, request_id)).status, 'not_found')
+  assert.deepEqual(p.storage.get('vault_intake'), [])
+})
+
+test('锁定状态与非法录入参数，登录建议长度和默认值，重置清除请求', async () => {
+  const p = vault({ secrets: {}, settings: { approval_ttl_minutes: 20 } })
+  assert.deepEqual(await intake(p), { status: 'needs_setup' })
+  p.setSecret('master_key', master)
+  for (const args of [{ kind: 'other' }, { title: ' ' }, { title: 'x'.repeat(121) },
+    { allowed_hosts: ' , ' }, { auth_scheme: 'invalid' }]) {
+    assert.equal((await intake(p, { ...suggestion, ...args })).status, 'invalid_request')
+  }
+  await assert.rejects(intake(p, { ...suggestion, allowed_hosts: 'user@evil.org' }), /有效域名/)
+  assert.ok(!p.storage.has('vault_intake'))
+  const { request_id, expiresAt } = await intake(p, { kind: 'login', title: 'Login', allowed_hosts: host,
+    username: 'a'.repeat(201), reason: 'b'.repeat(301) })
+  const [item] = state(p).intakeRequests
+  assert.equal(item.username.length, 200)
+  assert.equal(item.reason.length, 300)
+  assert.equal(item.authScheme, 'bearer')
+  assert.equal(expiresAt - p.clock.now, 1200000)
+  p.setSecret('master_key', 'wrong')
+  assert.deepEqual(await lookup(p, request_id), { status: 'key_mismatch' })
+  await ui(p, { type: 'reset', confirmed: true })
+  assert.ok(!p.storage.has('vault_intake'))
+})
+
+test('降级视图展示录入并拒绝', async () => {
+  const p = vault()
+  const { request_id } = await intake(p)
+  const fallback = { view: 'vault-fallback', params: {}, locale: 'zh-CN' }
+  const block = (await p.hook('view.data', fallback)).blocks.find(b => b.title === '待录入凭证')
+  const [row] = block.rows
+  assert.equal(row.id, request_id)
+  assert.equal(row.actions[0].id, 'decline_intake')
+  await p.hook('view.action', { ...fallback, row: row.id, action: 'decline_intake' })
+  assert.deepEqual(await lookup(p, request_id), { status: 'declined', request_id })
+  assert.ok(!(await p.hook('view.data', fallback)).blocks.some(b => b.title === block.title))
+})
+
+test('仅保留最近完结的 50 条，不挤掉待录入请求', async () => {
+  const p = vault()
+  const pending = await intake(p)
+  const ids = []
+  for (let i = 0; i < 51; i++) {
+    const { request_id } = await intake(p)
+    ids.push(request_id)
+    await ui(p, { type: 'decline_intake', id: request_id })
+  }
+  assert.equal((await lookup(p, pending.request_id)).status, 'pending')
+  assert.equal((await lookup(p, ids[0])).status, 'not_found')
+  assert.equal((await lookup(p, ids[1])).status, 'declined')
+  assert.equal(p.storage.get('vault_intake').length, 51)
+})
+
+function card(p, name, output, status = 'completed') {
+  const tool = { name, input: {}, status, output: JSON.stringify(output) }
+  const data = { view: 'vault-card', params: {}, locale: 'zh-CN',
+    subject: { slot: 'thread.tool-card', id: 'vault-tool-card', tool } }
+  return {
+    tool,
+    blocks: async () => (await p.hook('view.data', data)).blocks,
+    click: (action, values) => p.hook('view.action', { ...data, action, values })
+  }
+}
+
+test('会话卡片原生密钥框、表单校验、加密保存和侧栏同步', async () => {
+  const p = vault()
+  const output = await intake(p)
+  const c = card(p, 'request_credential', output)
+  const [notice, form] = await c.blocks()
+  assert.equal(notice.tone, 'info')
+  assert.match(notice.text, /sync/)
+  assert.equal(form.id, 'intake-form')
+  assert.equal(form.submit.id, 'save_intake')
+  assert.equal(form.actions[0].destructive, true)
+  const fields = Object.fromEntries(form.fields.map(f => [f.key, f]))
+  assert.equal(fields.secret.type, 'secret')
+  assert.equal(fields.secret.required, true)
+  assert.ok(!('value' in fields.secret))
+  assert.equal(fields.auth_scheme.options.length, 4)
+  assert.equal(fields.header_name.value, 'X-Token')
+  assert.equal(fields.header_prefix.value, 'Key ')
+  assert.equal(fields.policy.value, 'ask_first')
+  assert.equal(fields.title.maxLength, 120)
+  const values = { title: 'Webhook', allowed_hosts: 'chosen.org, api.chosen.org\nchosen.org',
+    policy: 'auto', auth_scheme: 'header', header_name: 'X-Access', header_prefix: 'Token ', secret }
+  for (const patch of [{ secret: '' }, { allowed_hosts: 'bad@host' }, { policy: 'other' }]) {
+    assert.ok((await c.click('save_intake', { ...values, ...patch })).error)
+  }
+  assert.equal(state(p).credentials.length, 0)
+  const before = p.refreshes.length
+  const result = await c.click('save_intake', values)
+  assert.ok(result.notice)
+  assert.ok(p.refreshes.length > before)
+  assert.deepEqual(state(p).intakeRequests, [])
+  assert.ok(!p.badges.has('vault'))
+  const [saved] = state(p).credentials
+  assert.deepEqual(saved.allowedHosts, ['chosen.org','api.chosen.org'])
+  assert.equal(saved.headerName, 'X-Access')
+  assert.equal(saved.policy, 'auto')
+  assert.equal(saved.title, 'Webhook')
+  const query = await lookup(p, output.request_id)
+  assert.deepEqual(query, { status: 'fulfilled', request_id: output.request_id, credential_id: saved.id })
+  const after = await c.blocks()
+  assert.equal(after.length, 1)
+  assert.equal(after[0].tone, 'success')
+  const envelope = p.storage.get('vault_sec:' + saved.id)
+  assert.ok(envelope.ct)
+  assert.ok(!JSON.stringify([result,after,p.posted,p.logs,query,[...p.storage]]).includes(JSON.stringify(secret)))
+  assert.ok(!JSON.stringify([result,after,p.posted,query]).includes(envelope.ct))
+  assert.ok((await c.click('save_intake', values)).error)
+  assert.equal(state(p).credentials.length, 1)
+})
+
+test('卡片按凭证类型显示字段，卡片和侧栏均能拒绝', async () => {
+  const p = vault()
+  for (const [kind,auth_scheme,key] of [['login','bearer','username'],['api','basic','username'],['api','query','query_param']]) {
+    const result = await intake(p, { ...suggestion, kind, auth_scheme, query_param: 'token' })
+    const c = card(p, 'request_credential', result)
+    const [,form] = await c.blocks()
+    assert.ok(form.fields.some(f => f.key === key))
+    assert.equal(form.fields.some(f => f.key === 'auth_scheme'), kind === 'api')
+    if (kind === 'login') await ui(p, { type: 'decline_intake', id: result.request_id })
+    else assert.ok((await c.click('decline_intake')).notice)
+    assert.equal((await lookup(p,result.request_id)).status,'declined')
+    assert.match((await c.blocks())[0].text,/已拒绝/)
+    assert.ok((await c.click('decline_intake')).error)
+  }
+})
+
+for (const name of ['http_request','browser_fill_login']) {
+  test(name + ' 会话卡片审批、重试与核销', async () => {
+    const { p } = browser()
+    const http = name === 'http_request'
+    const id = await add(p, { ...(http ? api : login), policy: 'ask_first' })
+    const run = approval_id => p.tool(name, { credential_id: id, ...(http ? { url } : {}), approval_id })
+    const result = await run()
+    assert.equal(result.status, 'approval_required')
+    const c = card(p, name, result)
+    const [notice, buttons] = await c.blocks()
+    assert.equal(notice.tone, 'warning')
+    assert.ok(notice.text.includes(host))
+    assert.deepEqual(buttons.actions.map(a => a.id), ['allow','auto','deny'])
+    assert.ok(buttons.actions[0].primary && buttons.actions[2].destructive)
+    assert.ok((await c.click('allow')).notice)
+    assert.deepEqual(state(p).pending, [])
+    assert.equal((await c.blocks())[0].tone, 'success')
+    assert.equal((await run(result.request_id)).status, 'ok')
+    assert.equal((await c.blocks())[0].tone, 'neutral')
+    assert.ok((await c.click('allow')).error)
+    const denied = card(p, name, await run())
+    await denied.click('deny')
+    assert.equal((await denied.blocks())[0].tone, 'neutral')
+    const auto = card(p, name, await run())
+    await auto.click('auto')
+    assert.equal(state(p).credentials[0].policy, 'auto')
+  })
+}
+
+test('卡片到期、锁定和普通结果不泄漏工具输出', async () => {
+  const p = vault()
+  const c = card(p, 'request_credential', await intake(p))
+  const a = card(p, 'http_request', await request(p, await add(p, { ...api,policy:'ask_first' })))
+  await p.advance(600001)
+  assert.match((await c.blocks())[0].text,/过期/)
+  assert.match((await a.blocks())[0].text,/过期/)
+  assert.ok((await c.click('save_intake', {})).error)
+  assert.ok((await a.click('allow')).error)
+  for (const [status,tone] of [['ok','success'],['host_denied','warning'],['request_failed','danger']]) {
+    const blocks = await card(p,'http_request',{ status,body:secret }).blocks()
+    assert.equal(blocks[0].tone,tone)
+    assert.ok(!JSON.stringify(blocks).includes(JSON.stringify(secret)))
+  }
+  for (const status of ['running','failed','cancelled']) {
+    const blocks = await card(p,'http_request',secret,status).blocks()
+    assert.equal(blocks[0].type, status === 'running' ? 'text' : 'notice')
+  }
+  const malformed = card(p,'http_request',{})
+  malformed.tool.output = '{broken'
+  assert.equal((await malformed.blocks())[0].tone,'warning')
+  p.setSecret('master_key','wrong')
+  assert.match((await c.blocks())[0].text,/不匹配/)
+  p.setSecret('master_key',null)
+  assert.match((await c.blocks())[0].text,/设置主密钥/)
+})
+
+test('右侧面板同步侧栏，状态条优先录入，审批后清空', async () => {
+  const p = vault({ locale: 'zh-CN' })
+  const pane = message => p.emit('ui.message', { ...page, view: 'vault-pane', frame: 'right', message })
+  const item = async (locale = 'zh-CN') => (await p.emit('slot.item', {
+    slot: 'statusbar.item', id: 'vault-status', locale
+  }))[0]
+  await pane({ type: 'init' })
+  assert.equal(state(p).status, 'ready')
+  assert.equal(await item(), null)
+  await pane({ type: 'save', credential: { ...api, policy: 'ask_first' }, secret })
+  assert.equal(p.posted.at(-1).frame, 'right')
+  assert.equal(p.posted.at(-1).message.type, 'saved')
+  const id = state(p).credentials[0].id
+  const approval = (await request(p, id)).request_id
+  const review = { text: '需要审批使用：Bot', detail: '发送 HTTP 请求 · ' + host, value: '点此批准 →',
+    tone: 'warning', icon: 'alert', open: { view: 'vault-pane', params: { approval } } }
+  assert.deepEqual(p.items.get('vault-status'), review)
+  assert.deepEqual(await item(), review)
+  assert.equal((await item('en')).value, 'Approve →')
+  const intakeId = (await intake(p)).request_id
+  const entry = { text: '需要录入密钥：Bot', detail: 'bots.qq.com, *.example.com', value: '2 项待办 →',
+    tone: 'warning', icon: 'bell', open: { view: 'vault-pane', params: { intake: intakeId } } }
+  assert.deepEqual(p.items.get('vault-status'), entry)
+  assert.deepEqual(await item(), entry)
+  assert.equal((await item('en')).text, 'Secret needed: Bot')
+  await pane({ type: 'save', intakeId, credential: login, secret })
+  assert.deepEqual(await item(), review)
+  assert.deepEqual(p.items.get('vault-status'), review)
+  await pane({ type: 'approve', id: approval, decision: 'allow' })
+  assert.equal(await item(), null)
+  assert.ok(!p.items.has('vault-status'))
+  assert.deepEqual(state(p).pending, [])
+  assert.equal((await request(p, id, { approval_id: approval })).status, 'ok')
+  await pane({ type: 'reveal', id })
+  assert.equal(p.posted.at(-1).frame, 'right')
+  assert.equal(p.posted.at(-1).message.type, 'secret')
+  for (const post of p.posted.filter(post => post.message.type === 'state')) {
+    assert.equal(post.view, undefined)
+    assert.equal(post.frame, undefined)
+  }
+})
+
+test('状态条截断长文本，锁定或到期后不显示', async () => {
+  const p = vault()
+  await intake(p, { ...suggestion, title: 'x'.repeat(120),
+    allowed_hosts: Array.from({ length: 20 }, (_, i) => i + '.example.com').join(',') })
+  const item = p.items.get('vault-status')
+  assert.equal(item.text.length, 80)
+  assert.equal(item.detail.length, 200)
+  assert.equal(item.value, 'Enter →')
+  const changed = () => p.emit('settings.changed', { key: 'master_key', secret: true, value: null })
+  p.setSecret('master_key', 'wrong')
+  await changed()
+  assert.ok(!p.items.has('vault-status'))
+  assert.deepEqual(await p.emit('slot.item', { slot: 'statusbar.item', id: 'vault-status', locale: 'en' }), [null])
+  p.setSecret('master_key', master)
+  await changed()
+  assert.equal(p.items.get('vault-status').value, 'Enter →')
+  await p.advance(600001)
+  assert.ok(!p.items.has('vault-status'))
+})
