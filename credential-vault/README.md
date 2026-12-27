@@ -1,15 +1,13 @@
-安全凭证存储库
+Credential Vault
 
-在插件页设置长随机主密钥并单独备份。打开侧边栏的安全凭证存储库，添加网站登录信息或 API 密钥，填写允许的服务器。可以在全局搜索中查找凭证，也可以在浏览器工具栏点击锁形按钮。当前站点只有一个匹配账号时，点击会直接填写。
+Set a long random master key on the plugin page and keep a backup. Open Credential Vault from the sidebar or side pane to store website logins and API keys with explicit allowed hosts. You can also search credentials in global Search or click the lock button in Kettu's browser toolbar to fill matching logins.
 
-智能体和 Bot 可以申请录入新凭证。请在安全凭证存储库核对用途和允许的域名，自行选择审批策略，再输入密码或 API 密钥。不要在对话中发送明文。申请方只能查询处理状态和录入成功后的凭证编号。
+Agents and Bots can search sanitized credential summaries, request new credentials through the vault UI, fill login forms, or send authenticated HTTP requests without ever reading raw secrets. When a credential is missing, the agent submits an intake request that lights up a bar under the composer and opens the side pane pre-filled with suggested hosts; you review or edit the hosts and enter the secret locally, never in chat.
 
-智能体可以搜索凭证摘要、申请填写登录表单或代发 HTTP 请求。默认每次询问。请在凭证库中核对操作、凭证和目标域名，再选择允许本次、允许并自动或拒绝。对话中的同意无效。批准后由智能体携申请编号重试，编号只能用一次，默认从发起时起 5 分钟有效。允许并自动会让此凭证在所有允许的域名上免审批。审批只限定凭证、操作和域名，不限定路径、请求正文或端口。
+Approval defaults to Ask every time. Review the credential, action, and target host in the side pane or vault page, then choose Allow once, Always allow, or Deny. Text approval in chat has no effect. Approved tickets are bound to the credential, action, and host and can only be used once.
 
-主密钥由 Kettu 存入系统钥匙串。每条密码或密钥使用独立的随机盐和随机数，通过 HMAC-SHA256 派生不同的加密和认证密钥，用 ChaCha20 加密，再用 HMAC-SHA256 校验凭证编号和密文。密文保存在本地插件存储。名称、账号、域名、鉴权配置、策略和最近 100 条使用记录以明文保存，请勿在这些字段中填写秘密。主密钥不匹配时，请换回原密钥。确认重置会永久删除所有凭证和记录。
+The master key is stored in your OS keychain by Kettu. Each secret is encrypted locally with ChaCha20 and authenticated with HMAC-SHA256 using per-entry random salts and nonces bound to the credential ID. Metadata such as titles, usernames, allowed hosts, auth schemes, policies, and the latest 100 activity records are stored in plaintext; do not put secrets in those fields.
 
-权限与边界
+Permissions and boundaries
 
-tools 提供检索、填表和请求工具，并向当前会话发送审批提醒。browser.control 用于检查页面和填写表单。network:* 用于访问用户指定的公网服务。只允许明确列出的域名，*.example.com 允许其子域，不含 example.com 本身。不自动跟随重定向。优先使用 HTTPS，HTTP 传输没有加密保护。
-
-插件不会把密码或密钥作为工具结果返回，也不会写入使用记录。请求支持 Bearer、自定义请求头、Basic 和查询参数。响应中的原值、网址编码和 Base64 会被遮盖。目标页面脚本及服务器能读取注入的内容，查询参数可能进入服务端日志，响应中的其他敏感数据或不同编码仍可能进入对话。请只允许可信站点，谨慎使用通配符和自动允许。
+tools provides credential lookup, intake requests, browser fill, and authenticated HTTP requests. browser.control checks the active page host and fills login inputs silently. network:* sends authenticated requests (Bearer, custom header, Basic, or query parameter) only to allowlisted public hosts without following redirects, and redacts raw, URL-encoded, and Base64 copies of the secret from responses. Allow only trusted domains and use wildcards or auto-allow carefully.

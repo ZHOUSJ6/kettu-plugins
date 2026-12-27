@@ -1,8 +1,20 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "credential-vault",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Encrypted vault for logins and API keys, hidden from AI",
+  "locales": {
+    "zh-CN": {
+      "title": "安全凭证存储库",
+      "description": "安全托管登录信息与 API 密钥，AI 不可见明文",
+      "about": "本地加密托管网站登录信息与 API 密钥，支持智能体安全申请录入、域名白名单校验、界面审批及无明文填表与代发请求。"
+    },
+    "en": {
+      "title": "Credential Vault",
+      "description": "Encrypted vault for logins and API keys, hidden from AI",
+      "about": "Locally encrypted vault for website logins and API keys with agent intake requests, host allowlists, UI approval, and zero-visibility browser fill and HTTP requests."
+    }
+  },
   "keywords": [
     "credentials",
     "vault",
@@ -16,6 +28,18 @@
       "api": 1,
       "kettu": ">=0.1.99 || 0.0.0",
       "category": "productivity",
+      "locales": {
+        "zh-CN": {
+          "title": "安全凭证存储库",
+          "description": "安全托管登录信息与 API 密钥，AI 不可见明文",
+          "about": "本地加密托管网站登录信息与 API 密钥，支持智能体安全申请录入、域名白名单校验、界面审批及无明文填表与代发请求。"
+        },
+        "en": {
+          "title": "Credential Vault",
+          "description": "Encrypted vault for logins and API keys, hidden from AI",
+          "about": "Locally encrypted vault for website logins and API keys with agent intake requests, host allowlists, UI approval, and zero-visibility browser fill and HTTP requests."
+        }
+      },
       "script": "./sh.kettu/main.js",
       "title": {
         "en": "Credential Vault",
