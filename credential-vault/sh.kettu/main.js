@@ -1,14 +1,14 @@
 // @ts-check
 /** @typedef {import('../../types').KettuToolContext} Context
  * @typedef {{id:string,kind:'login'|'api',title:string,username:string,primaryHost:string,allowedHosts:string[],authScheme:'bearer'|'header'|'basic'|'query',headerName:string,headerPrefix:string,queryParam:string,policy:'ask_first'|'auto',createdAt:number,updatedAt:number,lastUsedAt:number|null}} Credential
- * @typedef {{id:string,credentialId:string,title:string,action:string,targetHost:string,status:'pending'|'approved',expiresAt:number}} Approval
+ * @typedef {{id:string,credentialId:string,title:string,action:string,targetHost:string,status:'pending'|'approved',expiresAt:number,sessionId?:string|null}} Approval
  * @typedef {{credentialId:string,title:string,action:string,targetHost:string,time:number,result:string}} Audit
  * @typedef {{v:number,salt:string,nonce:string,ct:string,mac:string}} Envelope
  * @typedef {{credential_id:string,approval_id?:string,username_ref?:string,password_ref?:string,submit?:boolean}} Login
  * @typedef {{credential_id:string,approval_id?:string,url:string,method?:string,body?:string,headers_json?:string,timeout_ms?:number}} RequestArgs
  * @typedef {{query?:string,host?:string,kind?:string}} Filter
  * @typedef {{request_id?:string,kind?:'login'|'api',title?:string,allowed_hosts?:string,username?:string,auth_scheme?:Credential['authScheme'],header_name?:string,header_prefix?:string,query_param?:string,reason?:string}} IntakeArgs
- * @typedef {Pick<Credential,'id'|'kind'|'title'|'allowedHosts'|'username'|'authScheme'|'headerName'|'headerPrefix'|'queryParam'|'createdAt'> & {reason:string,status:'pending'|'fulfilled'|'declined',credentialId:string|null,expiresAt:number}} IntakeRequest
+ * @typedef {Pick<Credential,'id'|'kind'|'title'|'allowedHosts'|'username'|'authScheme'|'headerName'|'headerPrefix'|'queryParam'|'createdAt'> & {reason:string,status:'pending'|'fulfilled'|'declined',credentialId:string|null,expiresAt:number,sessionId?:string|null}} IntakeRequest
  * @typedef {{type:string,id:string,intakeId?:string,decision:string,confirmed:boolean,credential:Credential,secret?:string}} Message
  */
 const call = kettu.call.bind(kettu)
@@ -204,9 +204,12 @@ async function refresh(v) {
   }
   await call('ui.setBadge', 'vault', pending.length + intakeRequests.length)
   await call('ui.setItem', 'vault-status', statusItem(requests, await call('app.locale')))
-  await call('ui.postMessage', { type: 'state', status: v.status, pending, intakeRequests,
+  const publicPending = pending.map(({ sessionId: _s, ...rest }) => rest)
+  const publicIntake = intakeRequests.map(({ sessionId: _s, ...rest }) => rest)
+  await call('ui.postMessage', { type: 'state', status: v.status, pending: publicPending, intakeRequests: publicIntake,
     credentials: ready ? v.index : [], audit: ready ? v.audit : [],
     defaultPolicy: await call('settings.get', 'default_policy') })
+  await call('ui.postMessage', { type: 'ping_refresh' }, { view: 'vault-inline' })
   await call('views.refresh')
 }
 /** @param {Vault} v */
@@ -241,10 +244,50 @@ function normalize(input) {
 /** @param {IntakeRequest} r */
 const activeIntake = r => r.status === 'pending' && r.expiresAt > Date.now()
 
+/** @param {string|null|undefined} sessionId @param {string} text */
+async function notifySession(sessionId, text) {
+  if (!sessionId) return false
+  if (await call('settings.get', 'auto_continue') === false) return false
+  return call('sessions.send', { id: sessionId, text }).then(() => true, () => false)
+}
+
+/** @param {Vault} v @param {IntakeRequest} request @param {string|null} credentialId */
+async function notifyIntake(v, request, credentialId) {
+  if (!request.sessionId) return false
+  const zh = await call('app.locale') === 'zh-CN'
+  if (credentialId !== null) {
+    const saved = v.index.find(c => c.id === credentialId)
+    const title = saved?.title || request.title
+    const text = zh
+      ? `凭证「${title}」已在安全凭证存储库加密保存（request_id: ${request.id}，credential_id: ${credentialId}）。请直接使用该 credential_id 继续刚才的任务。`
+      : `Credential "${title}" was encrypted and saved in Credential Vault (request_id: ${request.id}, credential_id: ${credentialId}). Continue the task with this credential_id.`
+    return notifySession(request.sessionId, text)
+  }
+  const text = zh
+    ? `用户已拒绝在安全凭证存储库录入凭证「${request.title}」（request_id: ${request.id}），请停止需要该凭证的操作。`
+    : `The user declined to enter credential "${request.title}" in Credential Vault (request_id: ${request.id}). Stop actions that require it.`
+  return notifySession(request.sessionId, text)
+}
+
+/** @param {Approval} a @param {string} decision */
+async function notifyApproval(a, decision) {
+  if (!a.sessionId) return false
+  const zh = await call('app.locale') === 'zh-CN'
+  const op = a.action === 'login' ? (zh ? '填充登录信息' : 'Fill login') : (zh ? '发送 HTTP 请求' : 'Send HTTP request')
+  const text = decision === 'deny'
+    ? (zh
+      ? `用户已拒绝使用凭证「${a.title}」（${op} · ${a.targetHost}，request_id: ${a.id}），请停止该操作。`
+      : `The user denied using credential "${a.title}" (${op} · ${a.targetHost}, request_id: ${a.id}). Stop this action.`)
+    : (zh
+      ? `已在安全凭证存储库批准使用「${a.title}」（${op} · ${a.targetHost}，approval_id: ${a.id}）。请携带该 approval_id 重试刚才的调用。`
+      : `Approved "${a.title}" in Credential Vault (${op} · ${a.targetHost}, approval_id: ${a.id}). Retry the call with this approval_id.`)
+  return notifySession(a.sessionId, text)
+}
+
 /** @param {Vault} v @param {string} id @param {string|null} credentialId */
 async function finishIntake(v, id, credentialId) {
   const request = v.intake.find(r => r.id === id && activeIntake(r))
-  if (!request) return
+  if (!request) return null
   request.status = credentialId === null ? 'declined' : 'fulfilled'
   request.credentialId = credentialId
   // 完结后改用回查截止时间，按完结顺序保留最近 50 条。
@@ -253,6 +296,14 @@ async function finishIntake(v, id, credentialId) {
   v.intake = [...others.filter(r => r.status === 'pending'),
     ...others.filter(r => r.status !== 'pending').slice(-49), request]
   await call('storage.set', 'vault_intake', v.intake)
+  return request
+}
+
+/** @param {Vault} v @param {string} id */
+async function declineIntake(v, id) {
+  const finished = await finishIntake(v, id, null)
+  await refresh(v)
+  return finished ? notifyIntake(v, finished, null) : false
 }
 
 /** @param {IntakeArgs} args @param {Context} context */
@@ -280,7 +331,8 @@ exports.request_credential = (args, { session }) => serial(async v => {
   const expiresAt = createdAt + minutes * 60000
   v.intake.push({ id, kind, title, allowedHosts, authScheme, username: (args.username ?? '').trim().slice(0,200),
     headerName: args.header_name ?? '', headerPrefix: args.header_prefix ?? '', queryParam: args.query_param ?? '',
-    reason: (args.reason ?? '').trim().slice(0,300), status: 'pending', credentialId: null, createdAt, expiresAt })
+    reason: (args.reason ?? '').trim().slice(0,300), status: 'pending', credentialId: null, createdAt, expiresAt,
+    ...(session ? { sessionId: session } : {}) })
   await call('storage.set', 'vault_intake', v.intake)
   await refresh(v)
   await call('ui.openView', 'vault-pane', { intake: id })
@@ -289,7 +341,7 @@ exports.request_credential = (args, { session }) => serial(async v => {
     const zh = await call('app.locale') === 'zh-CN'
     notified = await call('tools.call', 'post_inbox', {
       kind: 'hand_off', renderKind: 'approval', context: title,
-      title: zh ? '请在安全凭证存储库录入凭证' : 'Enter a credential in Credential Vault',
+      title: zh ? '请在安全凭证存储库录入凭证（手机端点右上角 •••）' : 'Enter a credential in Credential Vault',
       facts: [{ label: zh ? '类型' : 'Type', value: kind === 'login' ? (zh ? '登录信息' : 'Login') : (zh ? 'API 密钥' : 'API key') },
         { label: zh ? '允许的域名' : 'Allowed hosts', value: allowedHosts.join(', ') }]
     }, { session }).then(result => !result.failed, () => false)
@@ -329,14 +381,15 @@ async function authorize(v, c, action, targetHost, approvalId, session) {
   if (c.policy === 'auto') return
   const id = await random(16)
   const expiresAt = Date.now() + Number(await call('settings.get', 'approval_ttl_minutes')) * 60000
-  v.approvals.push({ id, credentialId: c.id, title: c.title, action, targetHost, expiresAt, status: 'pending' })
+  v.approvals.push({ id, credentialId: c.id, title: c.title, action, targetHost, expiresAt, status: 'pending',
+    ...(session ? { sessionId: session } : {}) })
   await saveApprovals(v)
   await call('ui.openView', 'vault-pane', { approval: id })
   let notified = false
   if (session) {
     const zh = await call('app.locale') === 'zh-CN'
     notified = await call('tools.call', 'post_inbox', {
-      kind: 'hand_off', renderKind: 'approval', title: zh ? '请在凭证库中审批' : 'Review in Credential Vault',
+      kind: 'hand_off', renderKind: 'approval', title: zh ? '请在安全凭证存储库审批（手机端点右上角 •••）' : 'Review in Credential Vault',
       context: c.title, facts: [{ label: zh ? '域名' : 'Host', value: targetHost },
         { label: zh ? '操作' : 'Action', value: action === 'login' ? (zh ? '登录' : 'Login') : 'HTTP' }]
     }, { session }).then(result => !result.failed, () => false)
@@ -357,6 +410,7 @@ async function decide(v, id, decision) {
     }
   }
   await saveApprovals(v)
+  return notifyApproval(a, decision)
 }
 /** @param {Vault} v @param {Credential} c @param {string} action @param {string} targetHost @param {string} result */
 async function record(v, c, action, targetHost, result) {
@@ -493,8 +547,9 @@ async function changed(v, id, intakeId) {
   clearRevealed(id)
   v.approvals = v.approvals.filter(a => a.credentialId !== id)
   await call('storage.set', 'vault_index', v.index)
-  if (intakeId) await finishIntake(v, intakeId, id)
+  const finished = intakeId ? await finishIntake(v, intakeId, id) : null
   await saveApprovals(v)
+  return finished ? notifyIntake(v, finished, id) : false
 }
 /** @param {Vault} v @param {string} id */
 async function remove(v, id) {
@@ -525,25 +580,183 @@ async function save(v, input, secret, intakeId) {
   if (secret) await call('storage.set', 'vault_sec:' + id, await encrypt(v.master, id, secret))
   if (old) v.index[v.index.indexOf(old)] = c
   else v.index.push(c)
-  await changed(v, id, intakeId)
-  return c
+  const resumed = await changed(v, id, intakeId)
+  return { credential: c, resumed }
 }
 async function resetVault() {
   clearRevealed()
   for (const key of await call('storage.keys')) if (key.startsWith('vault_')) await call('storage.delete', key)
   await refresh(await readVault())
 }
-kettu.on('ui.message', ({ view, frame, message }) => serial(async v => {
+/** @param {string|undefined} text @returns {{ type: 'intake'|'approval'|null, requestId: string }} */
+function parseFencePayload(text) {
+  const raw = (text ?? '').trim()
+  if (!raw) return { type: null, requestId: '' }
+  try {
+    const parsed = JSON.parse(raw)
+    if (parsed && typeof parsed === 'object') {
+      const requestId = typeof parsed.request_id === 'string' ? parsed.request_id.trim() : ''
+      const type = parsed.type === 'intake' || parsed.type === 'approval' ? parsed.type : null
+      return { type, requestId }
+    }
+  } catch { /* fall back to key: value format */ }
+  const idMatch = /^\s*request_id\s*:\s*([a-z0-9_-]+)/im.exec(raw)
+  const typeMatch = /^\s*type\s*:\s*(intake|approval)\b/im.exec(raw)
+  return {
+    type: typeMatch ? /** @type {'intake'|'approval'} */ (typeMatch[1].toLowerCase()) : null,
+    requestId: idMatch ? idMatch[1] : ''
+  }
+}
+
+/** @param {Vault} v @param {string|undefined} text */
+async function buildInlineCardState(v, text) {
+  const autoContinue = await call('settings.get', 'auto_continue') !== false
+  if (v.status === 'needs_setup') return { state: 'needs_setup', autoContinue }
+  if (v.status === 'key_mismatch') return { state: 'key_mismatch', autoContinue }
+  const { type, requestId } = parseFencePayload(text)
+  if (!requestId) return { state: 'invalid', autoContinue }
+  if (type !== 'approval') {
+    const r = v.intake.find(item => item.id === requestId)
+    if (r) {
+      if (r.status === 'fulfilled') return { state: 'fulfilled', autoContinue: autoContinue && !!r.sessionId }
+      if (r.status === 'declined') return { state: 'declined', autoContinue: autoContinue && !!r.sessionId }
+      if (!activeIntake(r)) return { state: 'expired', autoContinue }
+      return {
+        state: 'intake_pending',
+        autoContinue: autoContinue && !!r.sessionId,
+        request: {
+          id: r.id, kind: r.kind, title: r.title, allowedHosts: r.allowedHosts,
+          username: r.username, authScheme: r.authScheme, headerName: r.headerName,
+          headerPrefix: r.headerPrefix, queryParam: r.queryParam, reason: r.reason,
+          expiresAt: r.expiresAt
+        },
+        defaultPolicy: String(await call('settings.get', 'default_policy'))
+      }
+    }
+  }
+  if (type !== 'intake') {
+    const a = v.approvals.find(item => item.id === requestId && item.expiresAt > Date.now())
+    if (a) {
+      if (a.status === 'approved') return { state: 'approved', autoContinue: autoContinue && !!a.sessionId }
+      return {
+        state: 'approval_pending',
+        autoContinue: autoContinue && !!a.sessionId,
+        approval: { id: a.id, title: a.title, action: a.action, targetHost: a.targetHost, expiresAt: a.expiresAt }
+      }
+    }
+  }
+  return { state: 'expired', autoContinue }
+}
+
+/** @param {Vault} v @param {string|undefined} text @param {boolean} zh @returns {Promise<import('../../types').ActionsViewData>} */
+async function inlineFallbackView(v, text, zh) {
+  const card = await buildInlineCardState(v, text)
+  const openVault = /** @type {import('../../types').ViewAction} */ ({
+    id: 'open_vault', label: zh ? '打开安全凭证存储库' : 'Open Credential Vault', icon: 'lock',
+    open: { view: 'vault-fallback' }
+  })
+  if (card.state === 'needs_setup') return {
+    text: zh ? '请先在插件设置中配置主密钥，完成后即可录入凭证。' : 'Set your master key in plugin settings first.',
+    actions: [openVault]
+  }
+  if (card.state === 'key_mismatch') return {
+    text: zh ? '主密钥不匹配，请恢复原主密钥或打开凭证库重置。' : 'Master key mismatch. Restore it in settings or open Vault to reset.',
+    actions: [openVault]
+  }
+  if (card.state === 'intake_pending' && card.request) {
+    const r = card.request
+    const heading = r.kind === 'login' ? (zh ? '待录入登录信息' : 'Login credential needed') : (zh ? '待录入 API 密钥' : 'API key needed')
+    const lines = [
+      `${heading}：${r.title}`,
+      `${zh ? '允许的域名' : 'Allowed hosts'}：${r.allowedHosts.join(', ')}`,
+      ...(r.reason ? [`${zh ? '申请用途' : 'Purpose'}：${r.reason}`] : [])
+    ]
+    return {
+      text: lines.join('\n').slice(0, 500),
+      actions: [
+        { id: 'open_intake', label: zh ? '填写并加密保存' : 'Enter & Save', icon: 'lock', primary: true,
+          open: { view: 'vault-intake', params: { id: r.id } } },
+        { id: 'decline_intake', label: zh ? '拒绝录入' : 'Decline', destructive: true }
+      ]
+    }
+  }
+  if (card.state === 'approval_pending' && card.approval) {
+    const a = card.approval
+    const op = a.action === 'login' ? (zh ? '填充登录信息' : 'Fill login') : (zh ? '发送 HTTP 请求' : 'Send HTTP request')
+    return {
+      text: `${zh ? '待审批使用' : 'Approval required'}：${a.title}\n${op} · ${a.targetHost}`.slice(0, 500),
+      actions: [
+        { id: 'allow', label: zh ? '允许本次' : 'Allow once', primary: true },
+        { id: 'auto', label: zh ? '允许并自动' : 'Always allow' },
+        { id: 'deny', label: zh ? '拒绝' : 'Deny', destructive: true }
+      ]
+    }
+  }
+  const labels = {
+    fulfilled: card.autoContinue
+      ? (zh ? '凭证已加密保存，已自动通知原会话继续执行。' : 'Credential saved. Resuming the session automatically.')
+      : (zh ? '凭证已加密保存，可以回复「继续」。' : 'Credential encrypted and saved. Tell the agent to continue.'),
+    approved: card.autoContinue
+      ? (zh ? '已批准本次使用，已自动通知原会话继续执行。' : 'Approved. Resuming the session automatically.')
+      : (zh ? '已批准本次使用，可以回复「继续」。' : 'Approved. Tell the agent to continue.'),
+    declined: zh ? '已拒绝本次凭证录入请求。' : 'Credential request declined.',
+    expired: zh ? '该请求已处理或已过期。' : 'Request handled or expired.',
+    invalid: zh ? '无法识别该凭证请求。' : 'Credential request not recognized.'
+  }
+  const msg = labels[/** @type {keyof typeof labels} */ (card.state)] ?? labels.invalid
+  return { text: msg, actions: [openVault] }
+}
+
+kettu.on('ui.message', ({ view, frame, message, subject }) => serial(async v => {
+  if (view === 'vault-inline') {
+    const m = /** @type {Message} */ (message)
+    const codeText = subject?.code?.text
+    const { type, requestId } = parseFencePayload(codeText)
+    const sendCard = async () => {
+      await call('ui.postMessage', { type: 'card_state', card: await buildInlineCardState(v, codeText) }, { frame })
+    }
+    if (m.type === 'init') return sendCard()
+    if (m.type === 'open_vault') {
+      /** @type {Record<string,string>|undefined} */
+      const openParams = requestId
+        ? (type === 'approval' ? { approval: requestId } : { intake: requestId })
+        : undefined
+      await call('ui.openView', 'vault-pane', openParams)
+      return
+    }
+    if (v.status !== 'ready') return sendCard()
+    try {
+      if (m.type === 'save_intake') {
+        const r = v.intake.find(item => item.id === requestId && activeIntake(item))
+        if (!r) return sendCard()
+        await save(v, { ...m.credential, kind: r.kind }, m.secret, r.id)
+        return sendCard()
+      }
+      if (m.type === 'decline_intake') {
+        await declineIntake(v, requestId)
+        return sendCard()
+      }
+      if (m.type === 'approve') {
+        const a = v.approvals.find(item => item.id === requestId && item.status === 'pending' && item.expiresAt > Date.now())
+        if (a) await decide(v, a.id, m.decision)
+        return sendCard()
+      }
+    } catch (error) {
+      await call('ui.postMessage', { type: 'error', message: error instanceof Error ? error.message : String(error) }, { frame })
+      if (!(error instanceof CredentialInputError)) throw error
+    }
+    return
+  }
   if (view !== 'vault' && view !== 'vault-pane') return
   const m = /** @type {Message} */ (message)
   if (m.type === 'reset' && m.confirmed === true && v.status === 'key_mismatch') return resetVault()
   if (m.type === 'init' || v.status !== 'ready') return refresh(v)
   try {
     switch (m.type) {
-      case 'approve': return await decide(v, m.id, m.decision)
+      case 'approve': return void await decide(v, m.id, m.decision)
       case 'decline_intake':
-        await finishIntake(v, m.id, null)
-        return await refresh(v)
+        await declineIntake(v, m.id)
+        return
       case 'save':
         await save(v, m.credential, m.secret, m.intakeId)
         break
@@ -648,9 +861,12 @@ async function cardData(v, tool, zh) {
   if (tool?.status === 'failed') return notice('danger', zh ? '操作失败' : 'Operation failed')
   if (tool?.status === 'cancelled') return notice('neutral', zh ? '操作已取消' : 'Operation cancelled')
   const { status, request_id } = cardOutput(tool)
+  const autoContinue = await call('settings.get', 'auto_continue') !== false
   if (tool?.name === 'request_credential' && status === 'input_required') {
     const r = v.intake.find(item => item.id === request_id)
-    if (r?.status === 'fulfilled') return notice('success', zh ? '已加密保存，可回复智能体继续' : 'Encrypted and saved. Tell the agent to continue.')
+    if (r?.status === 'fulfilled') return notice('success', autoContinue && r.sessionId
+      ? (zh ? '已加密保存，已自动通知会话继续执行' : 'Encrypted and saved. Resuming session automatically.')
+      : (zh ? '已加密保存，可回复智能体继续' : 'Encrypted and saved. Tell the agent to continue.'))
     if (r?.status === 'declined') return notice('neutral', zh ? '已拒绝录入' : 'Credential request declined')
     if (!r || !activeIntake(r)) return notice('warning', zh ? '录入请求已过期' : 'Credential request expired')
     return intakeCard(r, zh)
@@ -658,7 +874,9 @@ async function cardData(v, tool, zh) {
   if ((tool?.name === 'http_request' || tool?.name === 'browser_fill_login') && status === 'approval_required') {
     const a = v.approvals.find(item => item.id === request_id && item.expiresAt > Date.now())
     if (!a) return notice('neutral', zh ? '审批已处理或已过期' : 'Approval handled or expired')
-    if (a.status === 'approved') return notice('success', zh ? '已批准本次使用，可回复智能体继续' : 'Approved. Tell the agent to continue.')
+    if (a.status === 'approved') return notice('success', autoContinue && a.sessionId
+      ? (zh ? '已批准本次使用，已自动通知会话继续执行' : 'Approved. Resuming session automatically.')
+      : (zh ? '已批准本次使用，可回复智能体继续' : 'Approved. Tell the agent to continue.'))
     const operation = a.action === 'login' ? (zh ? '填充登录信息' : 'Fill login') : (zh ? '发送 HTTP 请求' : 'Send HTTP request')
     return { blocks: [
       { type: 'notice', tone: 'warning', text: [a.title, operation, a.targetHost].join(' · ') },
@@ -701,7 +919,7 @@ async function saveFromForm(v, kind, id, intakeId, fallbackAuthScheme, values, z
       username: fields.username ?? '', policy, authScheme, headerName: fields.header_name ?? '',
       headerPrefix: fields.header_prefix ?? '', queryParam: fields.query_param ?? ''
     }, secret || undefined, intakeId)
-    return { credential: saved }
+    return saved
   } catch (error) {
     if (error instanceof CredentialInputError) return { error: zh ? error.message : invalid }
     throw error
@@ -714,16 +932,23 @@ async function handleIntakeAction(v, requestId, action, values, zh, navigateBack
   const r = v.intake.find(item => item.id === requestId && activeIntake(item))
   if (!r) return stale
   if (action === 'decline_intake') {
-    await finishIntake(v, r.id, null)
-    await refresh(v)
-    return { notice: zh ? '已拒绝录入' : 'Credential request declined',
-      ...(navigateBack ? { open: { view: 'vault-fallback' } } : {}) }
+    const resumed = await declineIntake(v, r.id)
+    return {
+      notice: resumed
+        ? (zh ? '已拒绝录入，已通知原会话' : 'Declined and notified the session')
+        : (zh ? '已拒绝录入' : 'Credential request declined'),
+      ...(navigateBack ? { open: { view: 'vault-fallback' } } : {})
+    }
   }
   if (action === 'save_intake') {
     const result = await saveFromForm(v, r.kind, undefined, r.id, r.authScheme, values, zh)
     if ('error' in result) return { error: result.error }
-    return { notice: zh ? '凭证已加密保存' : 'Credential encrypted and saved',
-      ...(navigateBack ? { open: { view: 'vault-fallback' } } : {}) }
+    return {
+      notice: result.resumed
+        ? (zh ? '凭证已加密保存，已自动通知原会话继续' : 'Saved and resumed the session automatically')
+        : (zh ? '凭证已加密保存' : 'Credential encrypted and saved'),
+      ...(navigateBack ? { open: { view: 'vault-fallback' } } : {})
+    }
   }
   return stale
 }
@@ -739,8 +964,12 @@ async function cardAction(v, tool, action, values, zh) {
       (action === 'allow' || action === 'auto' || action === 'deny')) {
     const approval = v.approvals.find(a => a.id === request_id && a.status === 'pending' && a.expiresAt > Date.now())
     if (!approval) return stale
-    await decide(v, approval.id, action)
-    return { notice: action === 'deny' ? (zh ? '已拒绝' : 'Denied') : (zh ? '已批准' : 'Approved') }
+    const resumed = await decide(v, approval.id, action)
+    return {
+      notice: action === 'deny'
+        ? (resumed ? (zh ? '已拒绝，已通知原会话' : 'Denied and notified the session') : (zh ? '已拒绝' : 'Denied'))
+        : (resumed ? (zh ? '已批准，已自动通知原会话继续' : 'Approved and resumed the session') : (zh ? '已批准' : 'Approved'))
+    }
   }
   return stale
 }
@@ -765,14 +994,14 @@ function lockedText(status, zh) {
   if (status === 'needs_setup') return {
     title: zh ? '请先设置主密钥' : 'Set your master key',
     description: zh
-      ? '请打开「插件设置」填写主密钥并保存，随后此处会自动解锁。'
-      : 'Open Plugin settings to set a master key. The vault unlocks automatically once saved.'
+      ? '请前往 市场 › 已安装 › 插件 › 安全凭证存储库，在「设置」中填写主密钥并保存，返回后会自动解锁。'
+      : 'Go to Marketplace › Installed › Plugins › Credential Vault, set a master key under Settings, then return here.'
   }
   return {
     title: zh ? '主密钥不匹配' : 'Master key mismatch',
     description: zh
-      ? '当前主密钥无法解密已有凭证。请在「插件设置」恢复原密钥，或点下方重置存储库。'
-      : 'The configured master key cannot unlock this vault. Restore the original key in settings, or reset the vault below.'
+      ? '当前主密钥无法解密已有凭证。请前往 市场 › 已安装 › 插件 › 安全凭证存储库 恢复原密钥，或点下方重置存储库。'
+      : 'The configured master key cannot unlock this vault. Restore the original key in plugin settings, or reset the vault below.'
   }
 }
 
@@ -851,7 +1080,7 @@ async function detailView(v, id, zh) {
       ? { label: c.kind === 'login' ? (zh ? '密码（30 秒后自动隐藏）' : 'Password (auto-hides in 30s)') : (zh ? 'API 密钥（30 秒后自动隐藏）' : 'API key (auto-hides in 30s)'),
         value: plain.slice(0, 500), mono: true }
       : { label: c.kind === 'login' ? (zh ? '密码' : 'Password') : (zh ? 'API 密钥' : 'API key'),
-        value: zh ? '••••••••（点下方「查看明文」显示）' : '•••••••• (tap Show secret below)' },
+        value: zh ? '••••••••（点下方「查看明文」显示，30 秒后自动隐藏）' : '•••••••• (tap Show secret below; auto-hides in 30s)' },
     { label: zh ? '创建时间' : 'Created', value: formatTime(c.createdAt) },
     { label: zh ? '最近使用' : 'Last used', value: c.lastUsedAt ? formatTime(c.lastUsedAt) : (zh ? '尚未使用' : 'Never') }
   )
@@ -1020,8 +1249,14 @@ async function intakeFormView(v, requestId, zh) {
         { value: 'auto', label: zh ? '自动允许' : 'Allow automatically' }
       ] }
   )
+  const autoContinue = await call('settings.get', 'auto_continue') !== false
   return {
-    scope: [zh ? '录入申请的凭证' : 'Enter requested credential', ...(r.reason ? [r.reason.slice(0, 80)] : [])],
+    scope: [
+      autoContinue && r.sessionId
+        ? (zh ? '核对域名并输入密钥，保存后自动继续会话' : 'Check hosts & enter secret; session resumes automatically')
+        : (zh ? '录入申请的凭证' : 'Enter requested credential'),
+      ...(r.reason ? [r.reason.slice(0, 80)] : [])
+    ],
     fields,
     submit: { id: 'save_intake', label: zh ? '加密保存' : 'Encrypt & Save', icon: 'lock', primary: true },
     actions: [{
@@ -1078,8 +1313,12 @@ function fallbackListView(v, params, zh) {
     groups.push({ id: 'intake', title: zh ? '待录入凭证' : 'Credential requests', end: String(requests.length) })
     for (const r of requests) {
       rows.push({
-        id: r.id, group: 'intake', title: r.title, subtitle: r.allowedHosts.join(', ').slice(0, 300), icon: 'bell',
-        badges: [{ text: r.kind === 'login' ? (zh ? '登录信息' : 'Login') : (zh ? 'API 密钥' : 'API key'), tone: 'info' }],
+        id: r.id, group: 'intake', title: r.title, icon: 'bell',
+        subtitle: ((zh ? '点此填写密钥 · ' : 'Tap to enter secret · ') + r.allowedHosts.join(', ')).slice(0, 300),
+        badges: [
+          { text: zh ? '待录入' : 'Needs input', tone: 'warning' },
+          { text: r.kind === 'login' ? (zh ? '登录' : 'Login') : 'API', tone: 'info' }
+        ],
         actions: [
           { id: 'fill_intake', label: zh ? '填写并保存' : 'Enter & Save', icon: 'lock', primary: true,
             open: { view: 'vault-intake', params: { id: r.id } } },
@@ -1094,7 +1333,7 @@ function fallbackListView(v, params, zh) {
     for (const a of pending) {
       rows.push({
         id: a.id, group: 'approval', title: a.title, icon: 'alert',
-        subtitle: (a.action === 'login' ? (zh ? '登录' : 'Login') : 'HTTP') + ' · ' + a.targetHost,
+        subtitle: ((zh ? '点此允许本次 · ' : 'Tap to allow once · ') + (a.action === 'login' ? (zh ? '登录' : 'Login') : 'HTTP') + ' · ' + a.targetHost).slice(0, 300),
         badges: [{ text: zh ? '待审批' : 'Pending', tone: 'warning' }],
         actions: [
           { id: 'allow', label: zh ? '允许本次' : 'Allow once', primary: true },
@@ -1169,8 +1408,8 @@ function fallbackListView(v, params, zh) {
         ? (zh ? '当前站点暂无匹配凭证' : 'No credentials for this host')
         : (zh ? '还没有保存任何凭证' : 'No credentials saved yet'),
       description: zh
-        ? '把网站登录信息或 API 密钥加密保存在这里，智能体只能按白名单申请使用，始终看不到明文。'
-        : 'Store logins and API keys encrypted locally. Agents can request allowlisted use without seeing raw secrets.'
+        ? '点下方「新增登录」或「新增密钥」开始添加。密码仅在本机加密，AI 始终看不到明文。'
+        : 'Tap New login or New API key below to add one. Secrets stay encrypted locally and hidden from AI.'
     },
     actions
   }
@@ -1210,6 +1449,7 @@ async function handleDetailAction(v, id, action, zh) {
 kettu.on('view.data', ({ view, params, locale, subject }) => serial(async v => {
   const zh = locale === 'zh-CN'
   if (view === 'vault-card') return cardData(v, subject?.tool, zh)
+  if (view === 'vault-inline-fallback') return inlineFallbackView(v, subject?.code?.text, zh)
   if (view === 'vault-detail') return detailView(v, params.id, zh)
   if (view === 'vault-edit') return editFormView(v, params, zh)
   if (view === 'vault-intake') return intakeFormView(v, params.id, zh)
@@ -1224,6 +1464,28 @@ kettu.on('view.action', ({ view, params, row, action, locale, subject, values })
   }
   if (v.status !== 'ready') return { error: zh ? '请检查主密钥' : 'Check your master key' }
   if (view === 'vault-card') return cardAction(v, subject?.tool, action, values, zh)
+  if (view === 'vault-inline-fallback') {
+    const { requestId } = parseFencePayload(subject?.code?.text)
+    const stale = { error: zh ? '请求已处理或已过期' : 'Request handled or expired' }
+    if (!requestId) return stale
+    if (action === 'decline_intake') {
+      const r = v.intake.find(item => item.id === requestId && activeIntake(item))
+      if (!r) return stale
+      const resumed = await declineIntake(v, r.id)
+      return { notice: resumed ? (zh ? '已拒绝录入，已通知原会话' : 'Declined and notified the session') : (zh ? '已拒绝录入' : 'Credential request declined') }
+    }
+    if (action === 'allow' || action === 'auto' || action === 'deny') {
+      const a = v.approvals.find(item => item.id === requestId && item.status === 'pending' && item.expiresAt > Date.now())
+      if (!a) return stale
+      const resumed = await decide(v, a.id, action)
+      return {
+        notice: action === 'deny'
+          ? (resumed ? (zh ? '已拒绝，已通知原会话' : 'Denied and notified the session') : (zh ? '已拒绝' : 'Denied'))
+          : (resumed ? (zh ? '已批准，已自动通知原会话继续' : 'Approved and resumed the session') : (zh ? '已批准' : 'Approved'))
+      }
+    }
+    return stale
+  }
   if (view === 'vault-intake') return handleIntakeAction(v, params.id, action, values, zh, true)
   if (view === 'vault-edit' && action === 'save_credential') {
     const existing = params.id ? credential(v, params.id) : null
@@ -1236,16 +1498,19 @@ kettu.on('view.action', ({ view, params, row, action, locale, subject, values })
   if (view === 'vault-detail') return handleDetailAction(v, params.id, action, zh)
   if (view === 'vault-fallback') {
     if (action === 'decline_intake' && row) {
-      await finishIntake(v, row, null)
-      await refresh(v)
-      return { notice: zh ? '已拒绝录入' : 'Credential request declined' }
+      const resumed = await declineIntake(v, row)
+      return { notice: resumed ? (zh ? '已拒绝录入，已通知原会话' : 'Declined and notified the session') : (zh ? '已拒绝录入' : 'Credential request declined') }
     }
     if (action === 'allow' || action === 'auto' || action === 'deny') {
       const targetId = row || params.approval
       if (!targetId) return { error: zh ? '审批已失效' : 'Approval expired' }
-      await decide(v, targetId, action)
-      return { notice: action === 'deny' ? (zh ? '已拒绝' : 'Denied') : (zh ? '已批准' : 'Approved'),
-        ...(params.approval && !row ? { open: { view: 'vault-fallback' } } : {}) }
+      const resumed = await decide(v, targetId, action)
+      return {
+        notice: action === 'deny'
+          ? (resumed ? (zh ? '已拒绝，已通知原会话' : 'Denied and notified the session') : (zh ? '已拒绝' : 'Denied'))
+          : (resumed ? (zh ? '已批准，已自动通知原会话继续' : 'Approved and resumed the session') : (zh ? '已批准' : 'Approved')),
+        ...(params.approval && !row ? { open: { view: 'vault-fallback' } } : {})
+      }
     }
   }
 }))

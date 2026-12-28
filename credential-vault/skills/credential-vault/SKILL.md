@@ -13,13 +13,28 @@ When a task requires signing in to a website or calling an authenticated API, fo
 2. **Search existing credentials first.** Call `credential_vault__list_credentials` (filtering by `host`, `kind`, or `query`) to see if a matching credential already exists.
 3. **Request missing credentials through the vault.** If no matching credential exists:
    - Call `credential_vault__request_credential` with `kind` (`login` or `api`), a clear `title`, comma-separated `allowed_hosts`, optional `username`, `auth_scheme` (`bearer`, `header`, `basic`, or `query`), and a concise `reason`.
-   - Tell the user they can click the reminder bar below the input box (or the notice button) to open **Credential Vault** right beside the chat, review the allowed hosts, and enter the secret there.
-   - After the user confirms they saved it, call `credential_vault__request_credential` with `request_id` to obtain the new `credential_id`. If the status is `declined` or `expired`, stop and inform the user.
+   - When it returns `status: "input_required"` with a `request_id`, render the inline vault card directly in your reply using a `credential-vault` fenced block containing ONLY `type` and `request_id`:
+     ````markdown
+     ```credential-vault
+     {"type":"intake","request_id":"<request_id>"}
+     ```
+     ````
+   - Always include a concise, dual-platform hint right below the block so both desktop and mobile users know immediately where to enter the secret:
+     - Desktop / Web: enter and encrypt the secret directly in the card above (or via the reminder bar below the input box).
+     - Mobile app (iOS / Android): tap **`•••`** in the top-right corner of this session → **Credential Vault (安全凭证存储库)**, then tap the pending item at the top to fill and save.
+     - Note that saving or declining will automatically resume the session (if auto-continue is turned off in settings, simply reply to continue).
+   - Once the session receives the resume message (which includes `credential_id`) or the user confirms they saved it, continue immediately with that `credential_id` (or call `credential_vault__request_credential` with `request_id` if you only have `request_id`). If the status is `declined` or `expired`, stop and inform the user.
 4. **Inject without reading secrets.**
    - For website logins in Kettu's browser: navigate to the login page, optionally inspect refs with `browser_snapshot`, then call `credential_vault__browser_fill_login` with `credential_id` (and optional `username_ref`, `password_ref`, `submit`).
    - For authenticated API calls: call `credential_vault__http_request` with `credential_id`, `url`, `method`, optional `headers_json`, and `body`.
 5. **Handle approval cleanly.**
-   - If `browser_fill_login` or `http_request` returns `status: "approval_required"` with a `request_id`, pause and ask the user to approve the request via the reminder bar below the input box (or the **Credential Vault** side panel).
-   - Once the user says they approved it, retry the exact same tool call with `approval_id: request_id`.
+   - If `browser_fill_login` or `http_request` returns `status: "approval_required"` with a `request_id`, pause and render the inline approval card directly in your reply:
+     ````markdown
+     ```credential-vault
+     {"type":"approval","request_id":"<request_id>"}
+     ```
+     ````
+   - Include a brief dual-platform hint: Desktop/Web users can click **Allow once / Always allow / Deny** directly in the card (or reminder bar); Mobile app users can tap **`•••`** in the top-right corner → **Credential Vault (安全凭证存储库)** and tap the pending approval at the top. Approving or denying automatically resumes the session.
+   - Once the session receives the resume message with `approval_id` (or the user confirms approval), retry the exact same tool call with `approval_id: request_id`.
    - Never ask the user to type "approve" in chat as a substitute—approvals only work through the vault UI.
 6. **Respect vault errors.** If any tool returns `needs_setup` or `key_mismatch`, direct the user to configure or restore their master key in the Credential Vault plugin settings instead of retrying in a loop.

@@ -715,3 +715,132 @@ test('手机端录入表单、审批、详情填表、站点筛选、使用记�
   assert.equal(state(p).status, 'ready')
   assert.equal(state(p).credentials.length, 0)
 })
+
+test('code.fence 回复内联卡片支持录入、审批、降级按钮且不泄漏明文', async () => {
+  const p = vault()
+  const { request_id: intakeId } = await intake(p)
+  const fenceSubject = (text) => ({
+    slot: 'code.fence', id: 'vault-fence', code: { language: 'credential-vault', text }
+  })
+  const sendInline = (text, message, frame = 'inline1') => p.emit('ui.message', {
+    view: 'vault-inline', frame, params: {}, locale: 'zh-CN', subject: fenceSubject(text), message
+  })
+
+  // 1. 自定义内联卡片拉取录入请求并直接加密保存
+  const intakeCode = JSON.stringify({ type: 'intake', request_id: intakeId })
+  await sendInline(intakeCode, { type: 'init' })
+  const firstCard = p.posted.findLast(m => m.frame === 'inline1' && m.message.type === 'card_state').message.card
+  assert.equal(firstCard.state, 'intake_pending')
+  assert.equal(firstCard.request.id, intakeId)
+  assert.equal(firstCard.request.title, 'Bot')
+
+  // 降级视图 (actions) 提供直接打开原生录入表单或拒绝按钮
+  const fbIntake = await p.hook('view.data', {
+    view: 'vault-inline-fallback', params: {}, locale: 'zh-CN', subject: fenceSubject(intakeCode)
+  })
+  assert.deepEqual(fbIntake.actions[0].open, { view: 'vault-intake', params: { id: intakeId } })
+  assert.equal(fbIntake.actions[1].id, 'decline_intake')
+
+  // 在内联卡片提交保存
+  await sendInline(intakeCode, {
+    type: 'save_intake',
+    credential: { ...api, title: 'Inline Saved', policy: 'ask_first' },
+    secret
+  })
+  const afterSave = p.posted.findLast(m => m.frame === 'inline1' && m.message.type === 'card_state').message.card
+  assert.equal(afterSave.state, 'fulfilled')
+  assert.equal((await lookup(p, intakeId)).status, 'fulfilled')
+  assert.ok(p.posted.some(m => m.view === 'vault-inline' && m.message.type === 'ping_refresh'))
+  assert.ok(!JSON.stringify([p.posted, p.logs]).includes(JSON.stringify(secret)))
+
+  // 2. 审批内联卡片（含 YAML-like 文本解析与降级视图直接批准）
+  const credId = state(p).credentials[0].id
+  const { request_id: approvalId } = await request(p, credId)
+  const approvalCode = `type: approval\nrequest_id: ${approvalId}`
+  await sendInline(approvalCode, { type: 'init' }, 'inline2')
+  const approvalCard = p.posted.findLast(m => m.frame === 'inline2' && m.message.type === 'card_state').message.card
+  assert.equal(approvalCard.state, 'approval_pending')
+  assert.equal(approvalCard.approval.targetHost, host)
+
+  const fbApproval = await p.hook('view.data', {
+    view: 'vault-inline-fallback', params: {}, locale: 'zh-CN', subject: fenceSubject(approvalCode)
+  })
+  assert.deepEqual(fbApproval.actions.map(a => a.id), ['allow', 'auto', 'deny'])
+
+  await sendInline(approvalCode, { type: 'approve', decision: 'allow' }, 'inline2')
+  const afterApprove = p.posted.findLast(m => m.frame === 'inline2' && m.message.type === 'card_state').message.card
+  assert.equal(afterApprove.state, 'approved')
+  assert.equal((await request(p, credId, { approval_id: approvalId })).status, 'ok')
+
+  // 3. 降级视图拒绝录入
+  const { request_id: declineId } = await intake(p)
+  const declineCode = JSON.stringify({ request_id: declineId })
+  const declined = await p.hook('view.action', {
+    view: 'vault-inline-fallback', params: {}, locale: 'zh-CN',
+    subject: fenceSubject(declineCode), action: 'decline_intake'
+  })
+  assert.ok(declined.notice)
+  assert.equal((await lookup(p, declineId)).status, 'declined')
+
+  // 4. 非法内容优雅提示
+  await sendInline('not-valid', { type: 'init' }, 'inline3')
+  const invalidCard = p.posted.findLast(m => m.frame === 'inline3' && m.message.type === 'card_state').message.card
+  assert.equal(invalidCard.state, 'invalid')
+})
+
+test('保存或审批后自动通知原会话继续，不含明文且可由开关关闭', async () => {
+  const sent = []
+  const p = vault({
+    locale: 'zh-CN',
+    sessions: [{ id: 'sess-a', state: 'ready' }],
+    sessionsSend: (opts) => { sent.push(opts); return { id: opts.id, delivered: 'sent' } }
+  })
+  const { request_id: intakeId } = await intake(p, suggestion, { session: 'sess-a' })
+  // 手机端表单保存后自动发消息给 sess-a，且不含密码明文
+  const savedRes = await p.hook('view.action', {
+    view: 'vault-intake', params: { id: intakeId }, locale: 'zh-CN', action: 'save_intake',
+    values: { title: 'Auto API', allowed_hosts: host, auth_scheme: 'header',
+      header_name: 'X-Token', header_prefix: 'Key ', secret, policy: 'ask_first' }
+  })
+  assert.match(savedRes.notice, /自动通知原会话继续/)
+  assert.equal(sent.length, 1)
+  assert.equal(sent[0].id, 'sess-a')
+  const savedId = state(p).credentials[0].id
+  assert.ok(sent[0].text.includes(savedId))
+  assert.ok(!sent[0].text.includes(secret))
+
+  // 审批通过后自动发消息给 sess-a（带 approval_id）
+  const { request_id: approvalId } = await request(p, savedId, {}, { session: 'sess-a' })
+  const allowRes = await p.hook('view.action', {
+    view: 'vault-fallback', params: {}, locale: 'zh-CN', row: approvalId, action: 'allow'
+  })
+  assert.match(allowRes.notice, /自动通知原会话继续/)
+  assert.equal(sent.length, 2)
+  assert.equal(sent[1].id, 'sess-a')
+  assert.ok(sent[1].text.includes(approvalId))
+  assert.ok(!sent[1].text.includes(secret))
+
+  // 拒绝录入后也通知原会话停止
+  const { request_id: declineId } = await intake(p, suggestion, { session: 'sess-a' })
+  const declineRes = await p.hook('view.action', {
+    view: 'vault-fallback', params: {}, locale: 'zh-CN', row: declineId, action: 'decline_intake'
+  })
+  assert.match(declineRes.notice, /已通知原会话/)
+  assert.equal(sent.length, 3)
+  assert.ok(sent[2].text.includes(declineId))
+
+  // 关闭 auto_continue 后不再自动发送会话消息
+  const pOff = vault({
+    locale: 'zh-CN',
+    settings: { auto_continue: false },
+    sessions: [{ id: 'sess-b', state: 'ready' }],
+    sessionsSend: (opts) => { sent.push(opts); return { id: opts.id, delivered: 'sent' } }
+  })
+  const { request_id: offIntake } = await intake(pOff, suggestion, { session: 'sess-b' })
+  await pOff.hook('view.action', {
+    view: 'vault-intake', params: { id: offIntake }, locale: 'zh-CN', action: 'save_intake',
+    values: { title: 'Manual API', allowed_hosts: host, auth_scheme: 'header',
+      header_name: 'X-Token', header_prefix: 'Key ', secret, policy: 'auto' }
+  })
+  assert.equal(sent.length, 3)
+})

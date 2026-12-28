@@ -56,7 +56,8 @@
       "permissions": [
         "tools",
         "browser.control",
-        "network:*"
+        "network:*",
+        "sessions.control"
       ],
       "settings": [
         {
@@ -106,6 +107,19 @@
           "title": {
             "en": "Approval lifetime (minutes)",
             "zh-CN": "审批有效期（分钟）"
+          }
+        },
+        {
+          "key": "auto_continue",
+          "type": "boolean",
+          "default": true,
+          "title": {
+            "en": "Auto-continue session after saving or approving",
+            "zh-CN": "保存或审批后自动继续会话"
+          },
+          "description": {
+            "en": "Automatically notify the originating session so the agent resumes right after you save, approve, or decline.",
+            "zh-CN": "在录入保存、批准或拒绝后自动通知原会话，让智能体立即继续执行。"
           }
         }
       ],
@@ -164,6 +178,26 @@
           "title": {
             "en": "Activity",
             "zh-CN": "使用记录"
+          }
+        },
+        {
+          "id": "vault-inline",
+          "kind": "custom",
+          "icon": "lock",
+          "title": {
+            "en": "Credential Vault prompt",
+            "zh-CN": "安全凭证交互卡片"
+          },
+          "entry": "./sh.kettu/ui/card.html",
+          "fallback": "vault-inline-fallback"
+        },
+        {
+          "id": "vault-inline-fallback",
+          "kind": "actions",
+          "icon": "lock",
+          "title": {
+            "en": "Credential Vault prompt",
+            "zh-CN": "安全凭证交互卡片"
           }
         },
         {
@@ -242,6 +276,21 @@
             "zh-CN": "安全凭证存储库"
           },
           "view": "vault-pane"
+        },
+        {
+          "slot": "code.fence",
+          "id": "vault-fence",
+          "view": "vault-inline",
+          "icon": "lock",
+          "title": {
+            "en": "Credential Vault inline card",
+            "zh-CN": "会话内凭证交互卡片"
+          },
+          "when": {
+            "languages": [
+              "credential-vault"
+            ]
+          }
         }
       ],
       "tools": [
