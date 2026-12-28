@@ -259,16 +259,19 @@ test('降级视图审批、详情策略和删除', async () => {
   const first = await request(p,id)
   const fallback = { view:'vault-fallback',params:{},locale:'zh-CN' }
   const data = await p.hook('view.data',fallback)
-  const pending = data.blocks[0].rows[0]
+  const pending = data.rows.find(r => r.group === 'approval')
   assert.equal(pending.id,first.request_id)
   assert.deepEqual(pending.actions.map(a => a.id),['allow','auto','deny'])
   await p.hook('view.action',{ ...fallback,row:pending.id,action:'allow' })
   assert.equal((await request(p,id,{approval_id:pending.id})).status,'ok')
-  const detail = { ...data.blocks[1].rows[0].actions[0].open,locale:'zh-CN' }
-  assert.equal((await p.hook('view.data',detail)).title,api.title)
+  const credRow = data.rows.find(r => r.group === 'api')
+  const detail = { ...credRow.actions[0].open,locale:'zh-CN' }
+  const detailData = await p.hook('view.data',detail)
+  assert.equal(detailData.title,api.title)
   await p.hook('view.action',{ ...detail,action:'policy' })
   assert.equal(state(p).credentials[0].policy,'auto')
-  await p.hook('view.action',{ ...detail,action:'delete' })
+  const delResult = await p.hook('view.action',{ ...detail,action:'delete' })
+  assert.deepEqual(delResult.open,{ view:'vault-fallback' })
   assert.equal(state(p).credentials.length,0)
   assert.ok(!p.storage.has('vault_sec:' + id))
 })
@@ -377,13 +380,13 @@ test('降级视图展示录入并拒绝', async () => {
   const p = vault()
   const { request_id } = await intake(p)
   const fallback = { view: 'vault-fallback', params: {}, locale: 'zh-CN' }
-  const block = (await p.hook('view.data', fallback)).blocks.find(b => b.title === '待录入凭证')
-  const [row] = block.rows
+  const row = (await p.hook('view.data', fallback)).rows.find(r => r.group === 'intake')
   assert.equal(row.id, request_id)
-  assert.equal(row.actions[0].id, 'decline_intake')
+  assert.deepEqual(row.actions.map(a => a.id), ['fill_intake', 'decline_intake'])
+  assert.deepEqual(row.actions[0].open, { view: 'vault-intake', params: { id: request_id } })
   await p.hook('view.action', { ...fallback, row: row.id, action: 'decline_intake' })
   assert.deepEqual(await lookup(p, request_id), { status: 'declined', request_id })
-  assert.ok(!(await p.hook('view.data', fallback)).blocks.some(b => b.title === block.title))
+  assert.ok(!(await p.hook('view.data', fallback)).rows.some(r => r.group === 'intake'))
 })
 
 test('仅保留最近完结的 50 条，不挤掉待录入请求', async () => {
@@ -593,4 +596,122 @@ test('状态条截断长文本，锁定或到期后不显示', async () => {
   assert.equal(p.items.get('vault-status').value, 'Enter →')
   await p.advance(600001)
   assert.ok(!p.items.has('vault-status'))
+})
+
+test('手机端新增、编辑与密钥轮换，留空保留原密文', async () => {
+  const p = vault()
+  const createLogin = { view: 'vault-edit', params: { kind: 'login', host }, locale: 'zh-CN' }
+  const loginForm = await p.hook('view.data', createLogin)
+  const loginFields = Object.fromEntries(loginForm.fields.map(f => [f.key, f]))
+  assert.equal(loginFields.allowed_hosts.value, host)
+  assert.equal(loginFields.secret.required, true)
+  const missing = await p.hook('view.action', { ...createLogin, action: 'save_credential',
+    values: { title: 'My Login', allowed_hosts: host, username: 'alice', secret: '', policy: 'ask_first' } })
+  assert.ok(missing.error)
+  const created = await p.hook('view.action', { ...createLogin, action: 'save_credential',
+    values: { title: 'My Login', allowed_hosts: host, username: 'alice', secret, policy: 'ask_first' } })
+  assert.equal(created.open.view, 'vault-detail')
+  const id = created.open.params.id
+  const envelopeBefore = p.storage.get('vault_sec:' + id)
+  const editView = { view: 'vault-edit', params: { id }, locale: 'zh-CN' }
+  const editForm = await p.hook('view.data', editView)
+  assert.equal(editForm.fields.find(f => f.key === 'secret').required, false)
+  const updated = await p.hook('view.action', { ...editView, action: 'save_credential',
+    values: { title: 'My Login 2', allowed_hosts: host + ', *.example.com', username: 'bob', secret: '', policy: 'auto' } })
+  assert.deepEqual(updated.open, { view: 'vault-detail', params: { id } })
+  assert.deepEqual(p.storage.get('vault_sec:' + id), envelopeBefore)
+  assert.equal(state(p).credentials[0].title, 'My Login 2')
+  assert.equal(state(p).credentials[0].policy, 'auto')
+  await p.hook('view.action', { ...editView, action: 'save_credential',
+    values: { title: 'My Login 2', allowed_hosts: host, username: 'bob', secret: 'new-pass-123', policy: 'auto' } })
+  assert.notDeepEqual(p.storage.get('vault_sec:' + id), envelopeBefore)
+
+  const createApi = { view: 'vault-edit', params: { kind: 'api' }, locale: 'en' }
+  const apiRes = await p.hook('view.action', { ...createApi, action: 'save_credential',
+    values: { title: 'API Key', allowed_hosts: host, auth_scheme: 'header', header_name: 'X-Key',
+      header_prefix: 'Token ', username: '', query_param: '', secret, policy: 'auto' } })
+  assert.equal(apiRes.open.view, 'vault-detail')
+  assert.equal((await request(p, apiRes.open.params.id)).status, 'ok')
+  assert.equal(p.requests[0].headers['x-key'], 'Token ' + secret)
+})
+
+test('手机端明文查看支持手动隐藏、30 秒自动隐藏与变更清除', async () => {
+  const p = vault()
+  const id = await add(p)
+  const detail = { view: 'vault-detail', params: { id }, locale: 'zh-CN' }
+  const before = await p.hook('view.data', detail)
+  assert.ok(!JSON.stringify(before).includes(JSON.stringify(secret)))
+  assert.ok(before.actions.some(a => a.id === 'reveal'))
+
+  const revealedNotice = await p.hook('view.action', { ...detail, action: 'reveal' })
+  assert.ok(revealedNotice.notice)
+  const shown = await p.hook('view.data', detail)
+  assert.ok(shown.fields.some(f => f.mono && f.value === secret))
+  assert.ok(shown.body.includes(secret))
+  assert.ok(shown.actions.some(a => a.id === 'hide'))
+
+  await p.hook('view.action', { ...detail, action: 'hide' })
+  assert.ok(!JSON.stringify(await p.hook('view.data', detail)).includes(JSON.stringify(secret)))
+
+  await p.hook('view.action', { ...detail, action: 'reveal' })
+  assert.ok((await p.hook('view.data', detail)).body.includes(secret))
+  const refreshesBefore = p.refreshes.length
+  await p.advance(30000)
+  assert.ok(p.refreshes.length > refreshesBefore)
+  assert.ok(!JSON.stringify(await p.hook('view.data', detail)).includes(JSON.stringify(secret)))
+
+  await p.hook('view.action', { ...detail, action: 'reveal' })
+  await p.hook('view.action', { ...detail, action: 'policy' })
+  assert.ok(!JSON.stringify(await p.hook('view.data', detail)).includes(JSON.stringify(secret)))
+})
+
+test('手机端录入表单、审批、详情填表、站点筛选、使用记录与重置', async () => {
+  const { p, pass } = browser()
+  const id = await add(p, { ...login, policy: 'ask_first' })
+  const { request_id: intakeId } = await intake(p)
+
+  // 从列表点击录入行打开 vault-intake 表单并保存
+  const intakeList = await p.hook('view.data', { view: 'vault-fallback', params: { intake: intakeId }, locale: 'zh-CN' })
+  assert.deepEqual(intakeList.actions[0].open, { view: 'vault-intake', params: { id: intakeId } })
+  const intakeView = { view: 'vault-intake', params: { id: intakeId }, locale: 'zh-CN' }
+  const intakeForm = await p.hook('view.data', intakeView)
+  assert.equal(intakeForm.submit.id, 'save_intake')
+  const saveIntake = await p.hook('view.action', { ...intakeView, action: 'save_intake',
+    values: { title: 'Mobile API', allowed_hosts: host, auth_scheme: 'header',
+      header_name: 'X-Token', header_prefix: 'Key ', secret, policy: 'auto' } })
+  assert.deepEqual(saveIntake.open, { view: 'vault-fallback' })
+  assert.equal((await lookup(p, intakeId)).status, 'fulfilled')
+
+  // 通过 vault-fallback?approval=... 快捷审批
+  const approval = (await p.tool('browser_fill_login', { credential_id: id })).request_id
+  const approvalDirect = { view: 'vault-fallback', params: { approval }, locale: 'zh-CN' }
+  const approvalView = await p.hook('view.data', approvalDirect)
+  assert.deepEqual(approvalView.actions.map(a => a.id), ['allow', 'deny'])
+  const approved = await p.hook('view.action', { ...approvalDirect, action: 'allow' })
+  assert.deepEqual(approved.open, { view: 'vault-fallback' })
+  assert.equal((await p.tool('browser_fill_login', { credential_id: id, approval_id: approval })).status, 'ok')
+
+  // 详情页触发电脑浏览器填表
+  const detailViewReq = { view: 'vault-detail', params: { id }, locale: 'zh-CN' }
+  assert.ok((await p.hook('view.action', { ...detailViewReq, action: 'fill' })).notice)
+  assert.equal(pass.text, secret)
+
+  // 站点筛选与独立使用记录列表
+  const hostView = await p.hook('view.data', { view: 'vault-fallback', params: { host: 'none.invalid' }, locale: 'zh-CN' })
+  assert.equal(hostView.rows.length, 0)
+  assert.equal(hostView.empty.title, '当前站点暂无匹配凭证')
+  const auditView = await p.hook('view.data', { view: 'vault-audit', params: {}, locale: 'zh-CN' })
+  assert.equal(auditView.rows.length, 2)
+  assert.deepEqual(auditView.rows[0].actions[0].open, { view: 'vault-detail', params: { id } })
+
+  // 主密钥不匹配时的重置按钮
+  p.setSecret('master_key', 'wrong')
+  const mismatch = await p.hook('view.data', { view: 'vault-fallback', params: {}, locale: 'zh-CN' })
+  assert.equal(mismatch.empty.title, '主密钥不匹配')
+  assert.equal(mismatch.actions[0].id, 'reset')
+  assert.equal(mismatch.actions[0].destructive, true)
+  const resetRes = await p.hook('view.action', { view: 'vault-fallback', params: {}, locale: 'zh-CN', action: 'reset' })
+  assert.ok(resetRes.notice)
+  assert.equal(state(p).status, 'ready')
+  assert.equal(state(p).credentials.length, 0)
 })

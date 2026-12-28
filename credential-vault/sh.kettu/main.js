@@ -152,8 +152,49 @@ function statusItem({ pending, intakeRequests }, locale) {
 }
 
 let expiryTimer = 0
+/** @type {Map<string, { expiresAt: number, timer: number }>} */
+const revealedSecrets = new Map()
+const REVEAL_TTL_MS = 30000
+
+/** @param {string} [id] */
+function clearRevealed(id) {
+  if (id !== undefined) {
+    const entry = revealedSecrets.get(id)
+    if (entry) {
+      clearTimeout(entry.timer)
+      revealedSecrets.delete(id)
+    }
+    return
+  }
+  for (const entry of revealedSecrets.values()) clearTimeout(entry.timer)
+  revealedSecrets.clear()
+}
+
+/** @param {string} id */
+function revealSecret(id) {
+  clearRevealed(id)
+  const expiresAt = Date.now() + REVEAL_TTL_MS
+  const timer = setTimeout(() => {
+    revealedSecrets.delete(id)
+    call('views.refresh').catch(() => {})
+  }, REVEAL_TTL_MS)
+  revealedSecrets.set(id, { expiresAt, timer })
+}
+
+/** @param {string} id */
+function isRevealed(id) {
+  const entry = revealedSecrets.get(id)
+  if (!entry) return false
+  if (entry.expiresAt <= Date.now()) {
+    clearRevealed(id)
+    return false
+  }
+  return true
+}
+
 /** @param {Vault} v */
 async function refresh(v) {
+  if (v.status !== 'ready') clearRevealed()
   const requests = pendingRequests(v)
   const { ready, pending, intakeRequests } = requests
   clearTimeout(expiryTimer)
@@ -449,6 +490,7 @@ exports.http_request = (args, { session }) => serial(async v => {
 
 /** @param {Vault} v @param {string} id @param {string} [intakeId] */
 async function changed(v, id, intakeId) {
+  clearRevealed(id)
   v.approvals = v.approvals.filter(a => a.credentialId !== id)
   await call('storage.set', 'vault_index', v.index)
   if (intakeId) await finishIntake(v, intakeId, id)
@@ -484,14 +526,17 @@ async function save(v, input, secret, intakeId) {
   if (old) v.index[v.index.indexOf(old)] = c
   else v.index.push(c)
   await changed(v, id, intakeId)
+  return c
+}
+async function resetVault() {
+  clearRevealed()
+  for (const key of await call('storage.keys')) if (key.startsWith('vault_')) await call('storage.delete', key)
+  await refresh(await readVault())
 }
 kettu.on('ui.message', ({ view, frame, message }) => serial(async v => {
   if (view !== 'vault' && view !== 'vault-pane') return
   const m = /** @type {Message} */ (message)
-  if (m.type === 'reset' && m.confirmed === true && v.status === 'key_mismatch') {
-    for (const key of await call('storage.keys')) if (key.startsWith('vault_')) await call('storage.delete', key)
-    return refresh(await readVault())
-  }
+  if (m.type === 'reset' && m.confirmed === true && v.status === 'key_mismatch') return resetVault()
   if (m.type === 'init' || v.status !== 'ready') return refresh(v)
   try {
     switch (m.type) {
@@ -521,7 +566,10 @@ kettu.on('ui.message', ({ view, frame, message }) => serial(async v => {
     throw error
   }
 }))
-kettu.on('settings.changed', () => serial(refresh))
+kettu.on('settings.changed', () => serial(async v => {
+  clearRevealed()
+  await refresh(v)
+}))
 kettu.on('slot.search', ({ query }) => serial(async v => v.status !== 'ready' ? [] :
   search(v.index, { query }).slice(0, 20).map(c => ({ id: c.id, title: c.title,
     subtitle: c.allowedHosts.join(', ').slice(0,300), open: { view: 'vault', params: { id: c.id } } }))))
@@ -636,39 +684,56 @@ async function cardData(v, tool, zh) {
   }
 }
 
+/** @param {Vault} v @param {'login'|'api'} kind @param {string|undefined} id @param {string|undefined} intakeId @param {Credential['authScheme']} fallbackAuthScheme @param {import('../../types').ViewActionRequest['values']} values @param {boolean} zh */
+async function saveFromForm(v, kind, id, intakeId, fallbackAuthScheme, values, zh) {
+  const invalid = zh ? '请检查名称、域名、鉴权方式和必填项' : 'Check the name, hosts, authentication and required fields'
+  if (!values || Object.values(values).some(value => typeof value !== 'string')) return { error: invalid }
+  const fields = /** @type {Record<string,string>} */ (values)
+  const { title, allowed_hosts, policy } = fields
+  const secret = fields.secret ?? ''
+  if (!title || title.trim().length > 120 || !allowed_hosts || (!id && !secret)) return { error: invalid }
+  if (policy !== 'auto' && policy !== 'ask_first') return { error: invalid }
+  const authScheme = kind === 'login' ? fallbackAuthScheme : (fields.auth_scheme ?? fallbackAuthScheme)
+  if (authScheme !== 'header' && authScheme !== 'query' && authScheme !== 'basic' && authScheme !== 'bearer') return { error: invalid }
+  try {
+    const saved = await save(v, {
+      id, kind, title, allowedHosts: allowed_hosts.split(/[,\s]+/).filter(Boolean),
+      username: fields.username ?? '', policy, authScheme, headerName: fields.header_name ?? '',
+      headerPrefix: fields.header_prefix ?? '', queryParam: fields.query_param ?? ''
+    }, secret || undefined, intakeId)
+    return { credential: saved }
+  } catch (error) {
+    if (error instanceof CredentialInputError) return { error: zh ? error.message : invalid }
+    throw error
+  }
+}
+
+/** @param {Vault} v @param {string} requestId @param {string} action @param {import('../../types').ViewActionRequest['values']} values @param {boolean} zh @param {boolean} navigateBack */
+async function handleIntakeAction(v, requestId, action, values, zh, navigateBack) {
+  const stale = { error: zh ? '请求已处理或已过期' : 'Request handled or expired' }
+  const r = v.intake.find(item => item.id === requestId && activeIntake(item))
+  if (!r) return stale
+  if (action === 'decline_intake') {
+    await finishIntake(v, r.id, null)
+    await refresh(v)
+    return { notice: zh ? '已拒绝录入' : 'Credential request declined',
+      ...(navigateBack ? { open: { view: 'vault-fallback' } } : {}) }
+  }
+  if (action === 'save_intake') {
+    const result = await saveFromForm(v, r.kind, undefined, r.id, r.authScheme, values, zh)
+    if ('error' in result) return { error: result.error }
+    return { notice: zh ? '凭证已加密保存' : 'Credential encrypted and saved',
+      ...(navigateBack ? { open: { view: 'vault-fallback' } } : {}) }
+  }
+  return stale
+}
+
 /** @param {Vault} v @param {CardTool} tool @param {string} action @param {import('../../types').ViewActionRequest['values']} values @param {boolean} zh */
 async function cardAction(v, tool, action, values, zh) {
   const { status, request_id } = cardOutput(tool)
   const stale = { error: zh ? '请求已处理或已过期' : 'Request handled or expired' }
-  if (tool?.name === 'request_credential' && status === 'input_required') {
-    const r = v.intake.find(item => item.id === request_id && activeIntake(item))
-    if (!r) return stale
-    if (action === 'decline_intake') {
-      await finishIntake(v, r.id, null)
-      await refresh(v)
-      return { notice: zh ? '已拒绝录入' : 'Credential request declined' }
-    }
-    if (action === 'save_intake') {
-      const invalid = { error: zh ? '请检查名称、域名、鉴权方式和必填项' : 'Check the name, hosts, authentication and required fields' }
-      if (!values || Object.values(values).some(value => typeof value !== 'string')) return invalid
-      const fields = /** @type {Record<string,string>} */ (values)
-      const { title, allowed_hosts, secret, policy } = fields
-      if (!title || title.trim().length > 120 || !allowed_hosts || !secret) return invalid
-      if (policy !== 'auto' && policy !== 'ask_first') return invalid
-      const authScheme = r.kind === 'login' ? r.authScheme : fields.auth_scheme
-      if (authScheme !== 'header' && authScheme !== 'query' && authScheme !== 'basic' && authScheme !== 'bearer') return invalid
-      try {
-        await save(v, {
-          kind: r.kind, title, allowedHosts: allowed_hosts.split(/[,\s]+/).filter(Boolean),
-          username: fields.username ?? '', policy, authScheme, headerName: fields.header_name ?? '',
-          headerPrefix: fields.header_prefix ?? '', queryParam: fields.query_param ?? ''
-        }, secret, r.id)
-      } catch (error) {
-        if (error instanceof CredentialInputError) return { error: zh ? error.message : invalid.error }
-        throw error
-      }
-      return { notice: zh ? '凭证已加密保存' : 'Credential encrypted and saved' }
-    }
+  if (tool?.name === 'request_credential' && status === 'input_required' && request_id) {
+    return handleIntakeAction(v, request_id, action, values, zh, false)
   }
   if ((tool?.name === 'http_request' || tool?.name === 'browser_fill_login') && status === 'approval_required' &&
       (action === 'allow' || action === 'auto' || action === 'deny')) {
@@ -680,59 +745,507 @@ async function cardAction(v, tool, action, values, zh) {
   return stale
 }
 
+/** @param {number} ms */
+function formatTime(ms) {
+  const d = new Date(ms)
+  /** @param {number} n */
+  const pad = n => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
+}
+
+/** @param {string} text */
+function fencedText(text) {
+  const ticks = Math.max(3, ...((text.match(/`+/g) ?? []).map(s => s.length + 1)))
+  const fence = '`'.repeat(ticks)
+  return `${fence}text\n${text}\n${fence}`
+}
+
+/** @param {string} status @param {boolean} zh */
+function lockedText(status, zh) {
+  if (status === 'needs_setup') return {
+    title: zh ? '请先设置主密钥' : 'Set your master key',
+    description: zh
+      ? '请打开「插件设置」填写主密钥并保存，随后此处会自动解锁。'
+      : 'Open Plugin settings to set a master key. The vault unlocks automatically once saved.'
+  }
+  return {
+    title: zh ? '主密钥不匹配' : 'Master key mismatch',
+    description: zh
+      ? '当前主密钥无法解密已有凭证。请在「插件设置」恢复原密钥，或点下方重置存储库。'
+      : 'The configured master key cannot unlock this vault. Restore the original key in settings, or reset the vault below.'
+  }
+}
+
+/** @param {Credential} c @param {boolean} zh */
+function formatAuthScheme(c, zh) {
+  if (c.authScheme === 'header') {
+    const prefix = c.headerPrefix ? ` (${c.headerPrefix}…)` : ''
+    return `${zh ? '自定义请求头' : 'Custom header'}: ${c.headerName}${prefix}`
+  }
+  if (c.authScheme === 'basic') return 'HTTP Basic'
+  if (c.authScheme === 'query') return `${zh ? '查询参数' : 'Query parameter'}: ?${c.queryParam}=…`
+  return 'Bearer Token'
+}
+
+/** @param {Credential} c @param {boolean} zh */
+function formatCredentialSubtitle(c, zh) {
+  const extra = Math.max(0, c.allowedHosts.length - 1)
+  const sep = zh ? '，' : ', '
+  const more = zh ? `另外${extra}个服务器` : `${extra} more server${extra === 1 ? '' : 's'}`
+  if (c.kind === 'api') {
+    const base = zh ? 'API 密钥' : 'API key'
+    return `${base}${sep}${extra > 0 ? more : c.primaryHost}`
+  }
+  const base = c.username || (zh ? '网站登录' : 'Website login')
+  return extra > 0 ? `${base}${sep}${more}` : base
+}
+
+/** @param {Vault} v @param {Audit[]} audit @param {boolean} zh @returns {import('../../types').ViewRow[]} */
+function auditRows(v, audit, zh) {
+  const ids = new Set(v.index.map(c => c.id))
+  return audit.slice(0, 50).map((a, idx) => ({
+    id: `${a.time}-${idx}`,
+    title: a.title,
+    subtitle: `${a.action === 'login' ? (zh ? '登录填表' : 'Browser login') : (zh ? 'HTTP 请求' : 'HTTP request')} · ${a.targetHost}`.slice(0, 300),
+    icon: a.action === 'login' ? 'user' : 'globe',
+    badges: [{
+      text: a.result === 'ok' ? (zh ? '成功' : 'OK') : a.result === 'failed' ? (zh ? '失败' : 'Failed') : a.result.slice(0, 40),
+      tone: a.result === 'failed' ? 'danger' : 'success'
+    }],
+    since: a.time,
+    ...(ids.has(a.credentialId) ? {
+      actions: [{ id: 'detail', label: zh ? '查看凭证' : 'View credential', open: { view: 'vault-detail', params: { id: a.credentialId } } }]
+    } : {})
+  }))
+}
+
+/** @param {Vault} v @param {string} id @param {boolean} zh @returns {Promise<import('../../types').DetailViewData>} */
+async function detailView(v, id, zh) {
+  if (v.status !== 'ready') {
+    const msg = lockedText(v.status, zh)
+    return { title: msg.title, subtitle: msg.description, icon: 'lock' }
+  }
+  const c = v.index.find(item => item.id === id)
+  if (!c) return {
+    title: zh ? '凭证已删除或不存在' : 'Credential not found',
+    icon: 'lock',
+    actions: [{ id: 'back', label: zh ? '返回列表' : 'Back to list', icon: 'list', open: { view: 'vault-fallback' } }]
+  }
+  const showing = isRevealed(c.id)
+  const plain = showing ? await decrypt(v.master, c.id) : ''
+  /** @type {NonNullable<import('../../types').DetailViewData['fields']>} */
+  const fields = [
+    { label: zh ? '凭证类型' : 'Type', value: c.kind === 'login' ? (zh ? '网站登录' : 'Website login') : (zh ? 'API 密钥' : 'API key') }
+  ]
+  if (c.kind === 'login' || c.authScheme === 'basic') {
+    fields.push({ label: zh ? '账号 / 用户名' : 'Username', value: c.username || (zh ? '未填写' : 'None') })
+  }
+  if (c.kind === 'api') {
+    fields.push({ label: zh ? '鉴权方式' : 'Authentication', value: formatAuthScheme(c, zh) })
+  }
+  fields.push(
+    { label: zh ? '允许的域名' : 'Allowed hosts', value: c.allowedHosts.join(', ').slice(0, 500), mono: true },
+    { label: zh ? '审批策略' : 'Approval policy',
+      value: c.policy === 'auto' ? (zh ? '自动允许' : 'Allow automatically') : (zh ? '每次询问' : 'Ask every time') },
+    showing
+      ? { label: c.kind === 'login' ? (zh ? '密码（30 秒后自动隐藏）' : 'Password (auto-hides in 30s)') : (zh ? 'API 密钥（30 秒后自动隐藏）' : 'API key (auto-hides in 30s)'),
+        value: plain.slice(0, 500), mono: true }
+      : { label: c.kind === 'login' ? (zh ? '密码' : 'Password') : (zh ? 'API 密钥' : 'API key'),
+        value: zh ? '••••••••（点下方「查看明文」显示）' : '•••••••• (tap Show secret below)' },
+    { label: zh ? '创建时间' : 'Created', value: formatTime(c.createdAt) },
+    { label: zh ? '最近使用' : 'Last used', value: c.lastUsedAt ? formatTime(c.lastUsedAt) : (zh ? '尚未使用' : 'Never') }
+  )
+  /** @type {string[]} */
+  const bodyParts = []
+  if (showing) {
+    bodyParts.push(
+      (zh ? '**明文内容（30 秒后自动隐藏）**' : '**Plaintext secret (auto-hides in 30s)**') + '\n\n' + fencedText(plain)
+    )
+  }
+  const history = v.audit.filter(a => a.credentialId === c.id).slice(0, 10)
+  if (history.length) {
+    const lines = history.map(a => {
+      const op = a.action === 'login' ? (zh ? '登录填表' : 'Login') : 'HTTP'
+      const res = a.result === 'ok' ? (zh ? '成功' : 'OK') : a.result === 'failed' ? (zh ? '失败' : 'Failed') : a.result
+      return `- ${formatTime(a.time)} · ${op} · \`${a.targetHost}\` · ${res}`
+    })
+    bodyParts.push((zh ? '### 最近使用记录\n\n' : '### Recent activity\n\n') + lines.join('\n'))
+  }
+  /** @type {import('../../types').ViewAction[]} */
+  const actions = [
+    { id: showing ? 'hide' : 'reveal', icon: 'lock', primary: true,
+      label: showing ? (zh ? '隐藏明文' : 'Hide secret') : (zh ? '查看明文' : 'Show secret') },
+    { id: 'edit', label: zh ? '编辑' : 'Edit', icon: 'settings',
+      open: { view: 'vault-edit', params: { id: c.id } } },
+    { id: 'policy', icon: 'check',
+      label: c.policy === 'auto' ? (zh ? '改为每次询问' : 'Ask every time') : (zh ? '改为自动允许' : 'Allow automatically') }
+  ]
+  if (c.kind === 'login') actions.push({ id: 'fill', label: zh ? '填充到浏览器' : 'Fill browser', icon: 'globe' })
+  actions.push({
+    id: 'delete', label: zh ? '删除' : 'Delete', icon: 'trash', destructive: true,
+    confirm: zh ? `将永久删除「${c.title}」及其加密密钥，且无法恢复。` : `Permanently delete "${c.title}" and its encrypted secret?`
+  })
+  return {
+    title: c.title,
+    subtitle: formatCredentialSubtitle(c, zh),
+    icon: c.kind === 'login' ? 'user' : 'lock',
+    badges: [
+      { text: c.kind === 'login' ? (zh ? '网站登录' : 'Login') : (zh ? 'API 密钥' : 'API key'), tone: 'info' },
+      { text: c.policy === 'auto' ? (zh ? '自动允许' : 'Auto') : (zh ? '每次询问' : 'Ask first'),
+        tone: c.policy === 'auto' ? 'success' : 'neutral' }
+    ],
+    fields,
+    ...(bodyParts.length ? { body: bodyParts.join('\n\n') } : {}),
+    actions
+  }
+}
+
+/** @param {Vault} v @param {Record<string,string>} params @param {boolean} zh @returns {Promise<import('../../types').FormViewData>} */
+async function editFormView(v, params, zh) {
+  if (v.status !== 'ready') throw Error(lockedText(v.status, zh).title)
+  const existing = params.id ? v.index.find(item => item.id === params.id) : null
+  if (params.id && !existing) throw Error(zh ? '凭证已删除或不存在' : 'Credential not found')
+  const kind = existing ? existing.kind : (params.kind === 'api' ? 'api' : 'login')
+  const defaultPolicy = String(await call('settings.get', 'default_policy'))
+  const presetHost = params.host || ''
+  /** @type {import('../../types').FormField[]} */
+  const fields = [
+    { key: 'title', label: zh ? '名称' : 'Name', type: 'text', required: true, maxLength: 120,
+      value: existing?.title ?? presetHost,
+      placeholder: zh ? '例如 bots.qq.com 或内部 API' : 'e.g. bots.qq.com or Internal API' },
+    { key: 'allowed_hosts', label: zh ? '允许的域名' : 'Allowed hosts', type: 'text', required: true,
+      value: existing ? existing.allowedHosts.join(', ') : presetHost,
+      placeholder: 'bots.qq.com, *.example.com',
+      description: zh ? '支持精确域名与 *.example.com，多个域名用逗号或空格分隔' : 'Exact hosts or *.example.com, separated by commas or spaces' }
+  ]
+  if (kind === 'login') {
+    fields.push(
+      { key: 'username', label: zh ? '账号 / 用户名' : 'Username / Email', type: 'text',
+        value: existing?.username ?? '', placeholder: zh ? '邮箱、手机号或用户名' : 'Account or email' },
+      { key: 'secret', label: zh ? '密码' : 'Password', type: 'text', value: '', required: !existing, maxLength: 2000,
+        placeholder: existing ? (zh ? '留空则保留当前密码' : 'Leave blank to keep existing password') : (zh ? '输入密码' : 'Enter password'),
+        description: existing
+          ? (zh ? '留空则保留当前已加密密码；仅本地加密存储，AI 不可见' : 'Leave blank to keep existing password; encrypted locally and hidden from AI')
+          : (zh ? '仅本地加密存储，AI 不可见' : 'Encrypted locally and hidden from AI') }
+    )
+  } else {
+    fields.push(
+      { key: 'auth_scheme', label: zh ? '鉴权方式' : 'Authentication', type: 'choice',
+        value: existing?.authScheme ?? 'bearer',
+        options: [
+          { value: 'bearer', label: 'Bearer Token' },
+          { value: 'header', label: zh ? '自定义请求头' : 'Custom header' },
+          { value: 'basic', label: 'HTTP Basic' },
+          { value: 'query', label: zh ? '查询参数' : 'Query parameter' }
+        ] },
+      { key: 'secret', label: zh ? 'API 密钥 / Token' : 'API key / Token', type: 'text', value: '', required: !existing, maxLength: 2000,
+        placeholder: existing ? (zh ? '留空则保留当前密钥' : 'Leave blank to keep existing secret') : (zh ? '输入 API 密钥' : 'Enter API secret'),
+        description: existing
+          ? (zh ? '留空则保留当前已加密密钥；仅本地加密存储，AI 不可见' : 'Leave blank to keep existing secret; encrypted locally and hidden from AI')
+          : (zh ? '仅本地加密存储，AI 不可见' : 'Encrypted locally and hidden from AI') },
+      { key: 'username', label: zh ? '账号（Basic 鉴权时填写）' : 'Username (Basic auth only)', type: 'text',
+        value: existing?.username ?? '' },
+      { key: 'header_name', label: zh ? '请求头名称（自定义请求头时填写）' : 'Header name (Custom header only)', type: 'text',
+        value: existing?.headerName ?? '', placeholder: 'X-API-Key' },
+      { key: 'header_prefix', label: zh ? '请求头前缀（可选，自定义请求头）' : 'Header prefix (optional, Custom header)', type: 'text',
+        value: existing?.headerPrefix ?? '', placeholder: 'Bearer ' },
+      { key: 'query_param', label: zh ? '查询参数名（查询参数鉴权时填写）' : 'Query parameter (Query auth only)', type: 'text',
+        value: existing?.queryParam ?? '', placeholder: 'api_key' }
+    )
+  }
+  fields.push({
+    key: 'policy', label: zh ? '审批策略' : 'Approval policy', type: 'choice',
+    value: existing?.policy ?? defaultPolicy,
+    options: [
+      { value: 'ask_first', label: zh ? '每次询问' : 'Ask every time' },
+      { value: 'auto', label: zh ? '自动允许' : 'Allow automatically' }
+    ]
+  })
+  return {
+    scope: [existing
+      ? (zh ? '编辑凭证' : 'Edit credential')
+      : (kind === 'login' ? (zh ? '新增登录信息' : 'New login') : (zh ? '新增 API 密钥' : 'New API key'))],
+    fields,
+    submit: { id: 'save_credential', label: zh ? '加密保存' : 'Encrypt & Save', icon: 'lock', primary: true }
+  }
+}
+
+/** @param {Vault} v @param {string} requestId @param {boolean} zh @returns {Promise<import('../../types').FormViewData>} */
+async function intakeFormView(v, requestId, zh) {
+  if (v.status !== 'ready') throw Error(lockedText(v.status, zh).title)
+  const r = v.intake.find(item => item.id === requestId)
+  if (!r || !activeIntake(r)) {
+    throw Error(r?.status === 'fulfilled'
+      ? (zh ? '该录入请求已加密保存' : 'This credential request was saved')
+      : r?.status === 'declined'
+        ? (zh ? '已拒绝该录入请求' : 'This credential request was declined')
+        : (zh ? '录入请求已过期或不存在' : 'Credential request expired or not found'))
+  }
+  /** @type {import('../../types').FormField[]} */
+  const fields = [
+    { key: 'title', label: zh ? '名称' : 'Name', type: 'text', value: r.title, required: true, maxLength: 120 },
+    { key: 'allowed_hosts', label: zh ? '允许的域名' : 'Allowed hosts', type: 'text',
+      value: r.allowedHosts.join(', '), required: true,
+      description: zh ? '请核对域名，可自由修改；多个域名用逗号或空格分隔' : 'Verify or edit allowed hosts; separate multiple hosts with commas or spaces' }
+  ]
+  if (r.kind === 'login' || r.authScheme === 'basic') {
+    fields.push({ key: 'username', label: zh ? '账号' : 'Username', type: 'text', value: r.username })
+  }
+  if (r.kind === 'api') {
+    fields.push({
+      key: 'auth_scheme', label: zh ? '鉴权方式' : 'Authentication', type: 'choice', value: r.authScheme,
+      options: [
+        { value: 'bearer', label: 'Bearer Token' },
+        { value: 'header', label: zh ? '自定义请求头' : 'Custom header' },
+        { value: 'basic', label: 'HTTP Basic' },
+        { value: 'query', label: zh ? '查询参数' : 'Query parameter' }
+      ]
+    })
+    if (r.authScheme === 'header') fields.push(
+      { key: 'header_name', label: zh ? '请求头名称' : 'Header name', type: 'text', value: r.headerName },
+      { key: 'header_prefix', label: zh ? '前缀' : 'Prefix', type: 'text', value: r.headerPrefix }
+    )
+    if (r.authScheme === 'query') fields.push(
+      { key: 'query_param', label: zh ? '参数名' : 'Parameter name', type: 'text', value: r.queryParam }
+    )
+  }
+  fields.push(
+    { key: 'secret', label: r.kind === 'login' ? (zh ? '密码' : 'Password') : (zh ? 'API 密钥' : 'API key'),
+      type: 'text', value: '', required: true, maxLength: 2000,
+      description: zh ? '仅本地加密保存，明文不会进入对话' : 'Encrypted locally and kept out of chat' },
+    { key: 'policy', label: zh ? '审批策略' : 'Approval policy', type: 'choice',
+      value: String(await call('settings.get', 'default_policy')),
+      options: [
+        { value: 'ask_first', label: zh ? '每次询问' : 'Ask every time' },
+        { value: 'auto', label: zh ? '自动允许' : 'Allow automatically' }
+      ] }
+  )
+  return {
+    scope: [zh ? '录入申请的凭证' : 'Enter requested credential', ...(r.reason ? [r.reason.slice(0, 80)] : [])],
+    fields,
+    submit: { id: 'save_intake', label: zh ? '加密保存' : 'Encrypt & Save', icon: 'lock', primary: true },
+    actions: [{
+      id: 'decline_intake', label: zh ? '拒绝录入' : 'Decline', destructive: true,
+      confirm: zh ? `确认拒绝「${r.title}」的凭证录入请求？` : `Decline credential request for "${r.title}"?`
+    }]
+  }
+}
+
+/** @param {Vault} v @param {boolean} zh @returns {import('../../types').ListViewData} */
+function auditListView(v, zh) {
+  if (v.status !== 'ready') return { rows: [], empty: lockedText(v.status, zh) }
+  return {
+    refreshSeconds: 30,
+    rows: auditRows(v, v.audit, zh),
+    empty: {
+      title: zh ? '还没有使用记录' : 'No activity recorded yet',
+      description: zh ? '使用凭证登录填表或代发 HTTP 请求后，这里会记录操作与结果。' : 'Logins and HTTP requests using saved credentials will appear here.'
+    }
+  }
+}
+
+/** @param {Vault} v @param {Record<string,string>} params @param {boolean} zh @returns {import('../../types').ListViewData} */
+function fallbackListView(v, params, zh) {
+  if (v.status !== 'ready') {
+    const empty = lockedText(v.status, zh)
+    return {
+      rows: [],
+      empty,
+      ...(v.status === 'key_mismatch' ? {
+        actions: [{
+          id: 'reset', label: zh ? '重置存储库' : 'Reset vault', icon: 'trash', destructive: true,
+          confirm: zh
+            ? '将永久清空所有已保存的凭证、待审批请求和使用记录，并使用当前主密钥重新初始化。确定要重置吗？'
+            : 'All saved credentials, pending approvals, and activity logs will be permanently erased. Reset the vault?'
+        }]
+      } : {})
+    }
+  }
+  const requests = v.intake.filter(activeIntake)
+  const pending = v.approvals.filter(a => a.status === 'pending' && a.expiresAt > Date.now())
+  const filtered = params.host
+    ? v.index.filter(c => matches(c, params.host))
+    : params.id
+      ? v.index.filter(c => c.id === params.id)
+      : v.index
+  const logins = filtered.filter(c => c.kind === 'login')
+  const apis = filtered.filter(c => c.kind === 'api')
+  /** @type {import('../../types').ListGroup[]} */
+  const groups = []
+  /** @type {import('../../types').ViewRow[]} */
+  const rows = []
+  if (requests.length) {
+    groups.push({ id: 'intake', title: zh ? '待录入凭证' : 'Credential requests', end: String(requests.length) })
+    for (const r of requests) {
+      rows.push({
+        id: r.id, group: 'intake', title: r.title, subtitle: r.allowedHosts.join(', ').slice(0, 300), icon: 'bell',
+        badges: [{ text: r.kind === 'login' ? (zh ? '登录信息' : 'Login') : (zh ? 'API 密钥' : 'API key'), tone: 'info' }],
+        actions: [
+          { id: 'fill_intake', label: zh ? '填写并保存' : 'Enter & Save', icon: 'lock', primary: true,
+            open: { view: 'vault-intake', params: { id: r.id } } },
+          { id: 'decline_intake', label: zh ? '拒绝' : 'Decline', destructive: true,
+            confirm: zh ? `确认拒绝「${r.title}」的凭证录入请求？` : `Decline credential request for "${r.title}"?` }
+        ]
+      })
+    }
+  }
+  if (pending.length) {
+    groups.push({ id: 'approval', title: zh ? '待审批' : 'Pending approvals', end: String(pending.length) })
+    for (const a of pending) {
+      rows.push({
+        id: a.id, group: 'approval', title: a.title, icon: 'alert',
+        subtitle: (a.action === 'login' ? (zh ? '登录' : 'Login') : 'HTTP') + ' · ' + a.targetHost,
+        badges: [{ text: zh ? '待审批' : 'Pending', tone: 'warning' }],
+        actions: [
+          { id: 'allow', label: zh ? '允许本次' : 'Allow once', primary: true },
+          { id: 'auto', label: zh ? '允许并自动' : 'Always allow' },
+          { id: 'deny', label: zh ? '拒绝' : 'Deny', destructive: true }
+        ]
+      })
+    }
+  }
+  if (logins.length) groups.push({ id: 'login', title: zh ? '登录信息' : 'Logins', end: String(logins.length) })
+  if (apis.length) groups.push({ id: 'api', title: zh ? 'API 密钥与连接器' : 'API Keys & Connectors', end: String(apis.length) })
+  for (const c of [...logins, ...apis]) {
+    rows.push({
+      id: c.id, group: c.kind, title: c.title, subtitle: formatCredentialSubtitle(c, zh).slice(0, 300),
+      icon: c.kind === 'login' ? 'user' : 'lock',
+      badges: [{ text: c.policy === 'auto' ? (zh ? '自动允许' : 'Auto') : (zh ? '每次询问' : 'Ask first'),
+        tone: c.policy === 'auto' ? 'success' : 'neutral' }],
+      actions: [
+        { id: 'detail', label: zh ? '详情' : 'Details', open: { view: 'vault-detail', params: { id: c.id } } },
+        { id: 'edit', label: zh ? '编辑' : 'Edit', open: { view: 'vault-edit', params: { id: c.id } } }
+      ]
+    })
+  }
+  if (!params.id && !params.host && (rows.length > 0 || v.audit.length > 0)) {
+    groups.push({ id: 'more', title: zh ? '更多' : 'More' })
+    rows.push({
+      id: 'open-audit', group: 'more', title: zh ? '使用记录' : 'Activity log', icon: 'clock',
+      subtitle: v.audit.length
+        ? (zh ? `最近 ${v.audit.length} 条调用记录` : `${v.audit.length} recent entries`)
+        : (zh ? '暂无使用记录' : 'No activity yet'),
+      actions: [{ id: 'audit', label: zh ? '查看' : 'View', open: { view: 'vault-audit' } }]
+    })
+  }
+  /** @type {import('../../types').ViewAction[]} */
+  const actions = []
+  const focusedIntake = params.intake ? requests.find(r => r.id === params.intake) : null
+  const focusedApproval = params.approval ? pending.find(a => a.id === params.approval) : null
+  if (focusedIntake) {
+    actions.push({ id: 'open_intake', label: zh ? '填写待录入凭证' : 'Enter requested credential', icon: 'lock', primary: true,
+      open: { view: 'vault-intake', params: { id: focusedIntake.id } } })
+  } else if (focusedApproval) {
+    actions.push(
+      { id: 'allow', label: zh ? '允许本次' : 'Allow once', primary: true },
+      { id: 'deny', label: zh ? '拒绝' : 'Deny', destructive: true }
+    )
+  } else if (params.id && filtered.length === 1) {
+    actions.push(
+      { id: 'open_detail', label: zh ? '打开详情' : 'Open details', icon: 'lock', primary: true,
+        open: { view: 'vault-detail', params: { id: filtered[0].id } } },
+      { id: 'show_all', label: zh ? '显示全部' : 'Show all', open: { view: 'vault-fallback' } }
+    )
+  } else {
+    actions.push(
+      { id: 'new_login', label: zh ? '新增登录' : 'New login', icon: 'plus', primary: true,
+        open: { view: 'vault-edit', params: { kind: 'login', ...(params.host ? { host: params.host } : {}) } } },
+      { id: 'new_api', label: zh ? '新增密钥' : 'New API key', icon: 'plus',
+        open: { view: 'vault-edit', params: { kind: 'api', ...(params.host ? { host: params.host } : {}) } } }
+    )
+  }
+  /** @type {string[]} */
+  const scope = []
+  if (params.host) scope.push(params.host)
+  if (focusedIntake) scope.push(focusedIntake.title.slice(0, 80))
+  if (focusedApproval) scope.push(focusedApproval.title.slice(0, 80))
+  return {
+    refreshSeconds: 30,
+    ...(scope.length ? { scope } : {}),
+    groups,
+    rows,
+    empty: {
+      title: params.host
+        ? (zh ? '当前站点暂无匹配凭证' : 'No credentials for this host')
+        : (zh ? '还没有保存任何凭证' : 'No credentials saved yet'),
+      description: zh
+        ? '把网站登录信息或 API 密钥加密保存在这里，智能体只能按白名单申请使用，始终看不到明文。'
+        : 'Store logins and API keys encrypted locally. Agents can request allowlisted use without seeing raw secrets.'
+    },
+    actions
+  }
+}
+
+/** @param {Vault} v @param {string} id @param {string} action @param {boolean} zh */
+async function handleDetailAction(v, id, action, zh) {
+  const c = credential(v, id)
+  if (action === 'reveal') {
+    revealSecret(c.id)
+    return { notice: zh ? '已显示明文，30 秒后自动隐藏' : 'Secret revealed; auto-hides in 30s' }
+  }
+  if (action === 'hide') {
+    clearRevealed(c.id)
+    return { notice: zh ? '已隐藏明文' : 'Secret hidden' }
+  }
+  if (action === 'policy') {
+    c.policy = c.policy === 'auto' ? 'ask_first' : 'auto'
+    await changed(v, c.id)
+    return { notice: c.policy === 'auto' ? (zh ? '已改为自动允许' : 'Switched to allow automatically') : (zh ? '已改为每次询问' : 'Switched to ask every time') }
+  }
+  if (action === 'fill') {
+    if (c.kind !== 'login') return { error: zh ? '仅登录凭证支持浏览器填表' : 'Only login credentials support browser fill' }
+    const host = await currentHost(null).catch(() => '')
+    if (!host) return { error: zh ? '未检测到可用的浏览器页面' : 'No active browser page found' }
+    const result = await fill(v, c, host, { credential_id: c.id }, null)
+    if (result.status === 'ok') return { notice: zh ? '已向当前页面填充登录信息' : 'Login filled on current page' }
+    if (result.status === 'host_denied') return { error: zh ? '当前浏览器页面域名不在白名单中' : 'Current browser host is not allowed' }
+    return { error: zh ? '未在当前页面找到可填写的密码框' : 'No fillable password field found' }
+  }
+  if (action === 'delete') {
+    await remove(v, c.id)
+    return { notice: zh ? '已删除凭证' : 'Credential deleted', open: { view: 'vault-fallback' } }
+  }
+}
+
 kettu.on('view.data', ({ view, params, locale, subject }) => serial(async v => {
   const zh = locale === 'zh-CN'
   if (view === 'vault-card') return cardData(v, subject?.tool, zh)
-  const locked = v.status === 'needs_setup' ? (zh ? '请先设置主密钥' : 'Set your master key') :
-    (zh ? '主密钥不匹配' : 'Master key mismatch')
-  const ready = v.status === 'ready'
-  if (view === 'vault-detail') {
-    if (!ready) return { title: locked }
-    const c = v.index.find(item => item.id === params.id)
-    if (!c) return { title: zh ? '凭证已删除' : 'Credential deleted' }
-    return { title: c.title, subtitle: c.username, fields: [
-      { label: zh ? '允许的域名' : 'Allowed hosts', value: c.allowedHosts.join(', ').slice(0,500) }
-    ], actions: [
-      { id: 'policy', label: c.policy === 'auto' ? (zh ? '改为每次询问' : 'Ask every time') : (zh ? '改为自动允许' : 'Allow automatically') },
-      { id: 'delete', label: zh ? '删除' : 'Delete', destructive: true }
-    ] }
-  }
-  if (!ready) return { blocks: [{ type: 'heading', text: locked }] }
-  const requests = v.intake.filter(activeIntake)
-  return { refreshSeconds: 30, blocks: [
-    ...(requests.length ? [{ type: /** @type {const} */ ('list'), title: zh ? '待录入凭证' : 'Credential requests',
-      rows: requests.map(r => ({
-        id: r.id, title: r.title, subtitle: r.allowedHosts.join(', ').slice(0,300),
-        actions: [{ id: 'decline_intake', label: zh ? '拒绝' : 'Decline' }]
-      })) }] : []),
-    { type: 'list', title: zh ? '待审批' : 'Pending approvals',
-      rows: v.approvals.filter(a => a.status === 'pending').map(a => ({
-        id: a.id, title: a.title, subtitle: (a.action === 'login' ? (zh ? '登录' : 'Login') : 'HTTP') + ' · ' + a.targetHost,
-        actions: [{ id: 'allow', label: zh ? '允许本次' : 'Allow once' },
-          { id: 'auto', label: zh ? '允许并自动' : 'Always allow' },
-          { id: 'deny', label: zh ? '拒绝' : 'Deny' }]
-      })) },
-    { type: 'list', title: zh ? '凭证' : 'Credentials', rows: v.index.map(c => ({
-      id: c.id, title: c.title, subtitle: c.primaryHost,
-      actions: [{ id: 'detail', label: zh ? '详情' : 'Details', open: { view: 'vault-detail', params: { id: c.id } } }]
-    })) }
-  ] }
+  if (view === 'vault-detail') return detailView(v, params.id, zh)
+  if (view === 'vault-edit') return editFormView(v, params, zh)
+  if (view === 'vault-intake') return intakeFormView(v, params.id, zh)
+  if (view === 'vault-audit') return auditListView(v, zh)
+  return fallbackListView(v, params, zh)
 }))
 kettu.on('view.action', ({ view, params, row, action, locale, subject, values }) => serial(async v => {
-  if (v.status !== 'ready') return { error: locale === 'zh-CN' ? '请检查主密钥' : 'Check your master key' }
-  if (view === 'vault-card') return cardAction(v, subject?.tool, action, values, locale === 'zh-CN')
-  if (view === 'vault-fallback' && row) {
-    if (action === 'decline_intake') {
+  const zh = locale === 'zh-CN'
+  if (view === 'vault-fallback' && action === 'reset' && v.status === 'key_mismatch') {
+    await resetVault()
+    return { notice: zh ? '已重置存储库' : 'Vault reset' }
+  }
+  if (v.status !== 'ready') return { error: zh ? '请检查主密钥' : 'Check your master key' }
+  if (view === 'vault-card') return cardAction(v, subject?.tool, action, values, zh)
+  if (view === 'vault-intake') return handleIntakeAction(v, params.id, action, values, zh, true)
+  if (view === 'vault-edit' && action === 'save_credential') {
+    const existing = params.id ? credential(v, params.id) : null
+    const kind = existing ? existing.kind : (params.kind === 'api' ? 'api' : 'login')
+    const result = await saveFromForm(v, kind, existing?.id, undefined, existing?.authScheme ?? 'bearer', values, zh)
+    if ('error' in result) return { error: result.error }
+    return { notice: zh ? '凭证已加密保存' : 'Credential encrypted and saved',
+      open: { view: 'vault-detail', params: { id: result.credential.id } } }
+  }
+  if (view === 'vault-detail') return handleDetailAction(v, params.id, action, zh)
+  if (view === 'vault-fallback') {
+    if (action === 'decline_intake' && row) {
       await finishIntake(v, row, null)
       await refresh(v)
-    } else await decide(v, row, action)
-  }
-  if (view === 'vault-detail') {
-    const c = credential(v, params.id)
-    if (action === 'delete') await remove(v, c.id)
-    if (action === 'policy') {
-      c.policy = c.policy === 'auto' ? 'ask_first' : 'auto'
-      await changed(v, c.id)
+      return { notice: zh ? '已拒绝录入' : 'Credential request declined' }
+    }
+    if (action === 'allow' || action === 'auto' || action === 'deny') {
+      const targetId = row || params.approval
+      if (!targetId) return { error: zh ? '审批已失效' : 'Approval expired' }
+      await decide(v, targetId, action)
+      return { notice: action === 'deny' ? (zh ? '已拒绝' : 'Denied') : (zh ? '已批准' : 'Approved'),
+        ...(params.approval && !row ? { open: { view: 'vault-fallback' } } : {}) }
     }
   }
 }))

@@ -122,7 +122,9 @@
         },
         {
           "id": "vault-fallback",
-          "kind": "page",
+          "kind": "list",
+          "page": true,
+          "icon": "lock",
           "title": {
             "en": "Credential Vault",
             "zh-CN": "安全凭证存储库"
@@ -131,9 +133,37 @@
         {
           "id": "vault-detail",
           "kind": "detail",
+          "icon": "lock",
           "title": {
             "en": "Credential details",
             "zh-CN": "凭证详情"
+          }
+        },
+        {
+          "id": "vault-edit",
+          "kind": "form",
+          "icon": "settings",
+          "title": {
+            "en": "Edit credential",
+            "zh-CN": "编辑凭证"
+          }
+        },
+        {
+          "id": "vault-intake",
+          "kind": "form",
+          "icon": "bell",
+          "title": {
+            "en": "Enter credential",
+            "zh-CN": "录入凭证"
+          }
+        },
+        {
+          "id": "vault-audit",
+          "kind": "list",
+          "icon": "clock",
+          "title": {
+            "en": "Activity",
+            "zh-CN": "使用记录"
           }
         },
         {
