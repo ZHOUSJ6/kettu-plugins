@@ -696,7 +696,11 @@ test('手机端录入表单、审批、详情填表、站点筛选、使用记�
   assert.ok((await p.hook('view.action', { ...detailViewReq, action: 'fill' })).notice)
   assert.equal(pass.text, secret)
 
-  // 站点筛选与独立使用记录列表
+  // 站点筛选与独立使用记录列表，且常规列表排布顺序为：使用记录 → 待保存/待审批 → 已保存 + 底部原新增按钮
+  const normalList = await p.hook('view.data', { view: 'vault-fallback', params: {}, locale: 'zh-CN' })
+  assert.equal(normalList.groups[0].id, 'audit')
+  assert.equal(normalList.rows[0].id, 'open-audit')
+  assert.deepEqual(normalList.actions.map(a => a.id), ['new_login', 'new_api'])
   const hostView = await p.hook('view.data', { view: 'vault-fallback', params: { host: 'none.invalid' }, locale: 'zh-CN' })
   assert.equal(hostView.rows.length, 0)
   assert.equal(hostView.empty.title, '当前站点暂无匹配凭证')
@@ -843,4 +847,73 @@ test('保存或审批后自动通知原会话继续，不含明文且可由开�
       header_name: 'X-Token', header_prefix: 'Key ', secret, policy: 'auto' }
   })
   assert.equal(sent.length, 3)
+})
+
+test('使用记录与审批/录入卡片显示来源会话并支持点击跳回会话', async () => {
+  const { p } = browser()
+  // 使用带会话信息的 vault 测试审批、录入、审计和跳转
+  const s = { id: 'sess-src', title: '排查线上接口', projectName: 'billing', agent: 'claude', state: 'ready' }
+  const vp = vault({ locale: 'zh-CN', sessions: [s] })
+  const id = await add(vp, { ...api, policy: 'ask_first' })
+
+  // 1. 审批请求携带来源会话，显示在状态条、收件箱、降级列表、内联卡片和会话卡片中
+  const approval = await request(vp, id, {}, { session: s.id })
+  assert.equal(state(vp).pending[0].sessionTitle, '排查线上接口')
+  assert.equal(state(vp).pending[0].sessionProject, 'billing')
+  assert.equal(state(vp).pending[0].sessionAgent, 'claude')
+  assert.match(vp.items.get('vault-status').detail, /排查线上接口/)
+  assert.ok(vp.toolCalls.at(-1).input.facts.some(f => f.label === '来源会话' && f.value.includes('排查线上接口')))
+
+  const fb = await vp.hook('view.data', { view: 'vault-fallback', params: {}, locale: 'zh-CN' })
+  const pendingRow = fb.rows.find(r => r.group === 'approval')
+  assert.match(pendingRow.subtitle, /来源：排查线上接口 \(billing · claude\)/)
+
+  const fenceSubject = (text) => ({ slot: 'code.fence', id: 'vault-fence', code: { language: 'credential-vault', text } })
+  await vp.emit('ui.message', {
+    view: 'vault-inline', frame: 'f-src', params: {}, locale: 'zh-CN',
+    subject: fenceSubject(JSON.stringify({ type: 'approval', request_id: approval.request_id })),
+    message: { type: 'init' }
+  })
+  const inlineApproval = vp.posted.findLast(m => m.frame === 'f-src' && m.message.type === 'card_state').message.card.approval
+  assert.equal(inlineApproval.sessionTitle, '排查线上接口')
+  assert.equal(inlineApproval.sessionProject, 'billing')
+
+  // 点击侧栏审批卡片中的来源会话跳转到原会话
+  await ui(vp, { type: 'focus_session', id: approval.request_id })
+  assert.deepEqual(vp.opened.at(-1), { kind: 'session', id: s.id })
+
+  // 2. 批准并执行请求后，审计记录保存来源会话并在详情与使用记录列表展示
+  await approve(vp, approval.request_id, 'allow')
+  assert.equal((await request(vp, id, { approval_id: approval.request_id }, { session: s.id })).status, 'ok')
+  const entry = state(vp).audit[0]
+  assert.equal(entry.sessionId, s.id)
+  assert.equal(entry.sessionTitle, '排查线上接口')
+  assert.equal(entry.sessionProject, 'billing')
+  assert.equal(entry.sessionAgent, 'claude')
+
+  const auditList = await vp.hook('view.data', { view: 'vault-audit', params: {}, locale: 'zh-CN' })
+  assert.match(auditList.rows[0].subtitle, /来源：排查线上接口 \(billing · claude\)/)
+  assert.ok(auditList.rows[0].actions.some(a => a.id === 'focus_session'))
+  await vp.hook('view.action', { view: 'vault-audit', params: {}, locale: 'zh-CN', row: auditList.rows[0].id, action: 'focus_session' })
+  assert.deepEqual(vp.opened.at(-1), { kind: 'session', id: s.id })
+
+  const detail = await vp.hook('view.data', { view: 'vault-detail', params: { id }, locale: 'zh-CN' })
+  assert.match(detail.body, /排查线上接口 \(billing · claude\)/)
+
+  // 点击审计记录跳转到原会话（桌面端）
+  await ui(vp, { type: 'focus_session', id: s.id })
+  assert.deepEqual(vp.opened.at(-1), { kind: 'session', id: s.id })
+
+  // 3. 录入请求同样记录并显示来源会话
+  const req = await intake(vp, suggestion, { session: s.id })
+  assert.equal(state(vp).intakeRequests[0].sessionTitle, '排查线上接口')
+  const intakeForm = await vp.hook('view.data', { view: 'vault-intake', params: { id: req.request_id }, locale: 'zh-CN' })
+  assert.ok(intakeForm.scope.some(line => line.includes('排查线上接口')))
+
+  // 4. 手动界面填表标记为 manual
+  const loginId = await add(p)
+  await ui(p, { type: 'fill', id: loginId })
+  assert.equal(state(p).audit[0].source, 'manual')
+  const manualAudit = await p.hook('view.data', { view: 'vault-audit', params: {}, locale: 'zh-CN' })
+  assert.match(manualAudit.rows[0].subtitle, /来源：手动操作/)
 })

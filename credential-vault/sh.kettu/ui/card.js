@@ -9,6 +9,7 @@ const COPY = {
     approvalTitle: '请求使用凭证',
     opLogin: '填充登录信息',
     opHttp: '发送 HTTP 请求',
+    fromSession: '来自：',
     name: '名称',
     hosts: '允许的域名',
     username: '账号 / 用户名',
@@ -57,6 +58,7 @@ const COPY = {
     approvalTitle: 'Approval Required',
     opLogin: 'Fill browser login',
     opHttp: 'Send HTTP request',
+    fromSession: 'From: ',
     name: 'Name',
     hosts: 'Allowed hosts',
     username: 'Username',
@@ -110,6 +112,12 @@ const ui = {
 }
 
 const t = () => (ui.locale === 'zh-CN' ? COPY['zh-CN'] : COPY.en)
+
+function formatSessionSource(item) {
+  if (!item?.sessionTitle) return ''
+  const extra = [item.sessionProject, item.sessionAgent].filter(Boolean).join(' · ')
+  return extra ? `${item.sessionTitle} (${extra})` : item.sessionTitle
+}
 
 function el(tag, attrs = {}, ...children) {
   const node = document.createElement(tag)
@@ -365,6 +373,8 @@ function renderIntake(card) {
           ),
         )
 
+  const sessionSrc = formatSessionSource(r)
+  const subText = [sessionSrc ? `${c.fromSession}${sessionSrc}` : '', r.reason || ''].filter(Boolean).join(' · ')
   return el(
     'form',
     { className: 'card card--intake', onSubmit: submit },
@@ -382,7 +392,7 @@ function renderIntake(card) {
             className: 'head-title',
             textContent: `${r.kind === 'login' ? c.intakeLoginTitle : c.intakeApiTitle} · ${r.title}`,
           }),
-          r.reason ? el('p', { className: 'head-sub', textContent: r.reason }) : null,
+          subText ? el('p', { className: 'head-sub', textContent: subText }) : null,
         ),
       ),
       el('div', { className: 'head-pills' }, el('span', { className: 'pill pill--safe', textContent: c.safeBadge })),
@@ -477,6 +487,8 @@ function renderApproval(card) {
     render()
     kettu.postMessage({ type: 'approve', decision })
   }
+  const sessionSrc = formatSessionSource(a)
+  const subText = sessionSrc ? `${op} · ${c.fromSession}${sessionSrc}` : op
   return el(
     'section',
     { className: 'card card--approval' },
@@ -491,7 +503,7 @@ function renderApproval(card) {
           'div',
           { className: 'head-titles' },
           el('p', { className: 'head-title', textContent: `${c.approvalTitle} · ${a.title}` }),
-          el('p', { className: 'head-sub', textContent: op }),
+          el('p', { className: 'head-sub', textContent: subText }),
         ),
       ),
       el('div', { className: 'head-pills' }, el('span', { className: 'pill pill--host', textContent: a.targetHost })),

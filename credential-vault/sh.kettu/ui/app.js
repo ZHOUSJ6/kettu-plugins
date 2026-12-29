@@ -83,6 +83,9 @@ const COPY = {
     auditEmpty: '还没有使用记录',
     auditOk: '成功',
     auditFailed: '失败',
+    fromSession: '来源会话：',
+    manualSource: '手动操作',
+    jumpSession: '跳到会话',
     setupTitle: '请先设置主密钥',
     setupDesc: '请在 Kettu 插件设置页填写「主密钥」。主密钥由系统钥匙串托管，用于本地加密你的所有密码和 API 密钥，填写后此处会自动解锁。',
     mismatchTitle: '主密钥不匹配',
@@ -191,6 +194,9 @@ const COPY = {
     auditEmpty: 'No activity recorded yet',
     auditOk: 'Success',
     auditFailed: 'Failed',
+    fromSession: 'Session: ',
+    manualSource: 'Manual',
+    jumpSession: 'Open session',
     setupTitle: 'Set Your Master Key',
     setupDesc: 'Enter a master key in this plugin’s settings. Kettu stores it in your OS keychain to encrypt saved passwords and API keys locally.',
     mismatchTitle: 'Master Key Mismatch',
@@ -372,6 +378,36 @@ function formatTime(ms) {
   const d = new Date(ms)
   const pad = (n) => String(n).padStart(2, '0')
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
+}
+
+function formatSessionSource(item) {
+  const copy = t()
+  if (item?.source === 'manual') return copy.manualSource
+  if (!item?.sessionTitle && !item?.sessionId) return ''
+  const title = item.sessionTitle || String(item.sessionId).slice(0, 8)
+  const extra = [item.sessionProject, item.sessionAgent].filter(Boolean).join(' · ')
+  return extra ? `${title} (${extra})` : title
+}
+
+function renderSessionTag(item, focusId) {
+  const label = formatSessionSource(item)
+  if (!label) return null
+  const copy = t()
+  const text = `${copy.fromSession}${label}`
+  if (!focusId) {
+    return el('div', { className: 'session-meta', textContent: text })
+  }
+  return el(
+    'button',
+    {
+      type: 'button',
+      className: 'session-link',
+      title: copy.jumpSession,
+      onClick: () => kettu.postMessage({ type: 'focus_session', id: focusId }),
+    },
+    el('span', { className: 'session-link-text', textContent: text }),
+    el('span', { className: 'session-link-arrow', textContent: '↗' }),
+  )
 }
 
 function formatRemaining(expiresAt) {
@@ -574,6 +610,7 @@ function renderIntakeSection() {
           el('span', { className: 'pending-timer', 'data-expires': req.expiresAt, textContent: formatRemaining(req.expiresAt) }),
         ),
         el('div', { className: 'pending-title', textContent: req.title }),
+        renderSessionTag(req, req.sessionTitle ? req.id : null),
         req.reason ? el('p', { className: 'intake-reason', textContent: req.reason }) : null,
         el(
           'div',
@@ -628,6 +665,7 @@ function renderPendingSection() {
           el('span', { className: 'pending-timer', 'data-expires': item.expiresAt, textContent: formatRemaining(item.expiresAt) }),
         ),
         el('div', { className: 'pending-title', textContent: item.title }),
+        renderSessionTag(item, item.sessionTitle ? item.id : null),
         el(
           'div',
           { className: 'pending-meta' },
@@ -1097,6 +1135,7 @@ function renderDetail() {
                 'div',
                 { className: 'audit-main' },
                 el('span', { className: 'audit-host', textContent: `${entry.action === 'login' ? copy.actionLogin : copy.actionHttp} · ${entry.targetHost}` }),
+                renderSessionTag(entry, entry.sessionId || null),
                 el('span', { className: 'audit-time', textContent: formatTime(entry.time) }),
               ),
               el('span', { className: `pill ${failed ? 'pill-danger' : 'pill-auto'}`, textContent: label }),

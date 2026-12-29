@@ -871,6 +871,51 @@ button {
   color: var(--v-text-tertiary);
 }
 
+.session-meta {
+  font-size: 0.8rem;
+  color: var(--v-text-secondary);
+  margin: 2px 0 4px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.session-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  margin: 2px 0 4px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  border: 1px solid var(--v-border-subtle);
+  background: var(--v-bg-subtle);
+  color: var(--v-text-secondary);
+  font-size: 0.78rem;
+  line-height: 1.35;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.session-link:hover {
+  background: var(--v-bg-hover);
+  border-color: var(--v-border-default);
+  color: var(--v-text-primary);
+}
+
+.session-link-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.session-link-arrow {
+  flex: 0 0 auto;
+  font-size: 0.75rem;
+  opacity: 0.75;
+}
+
 /* Empty / Setup / Error / Loading states */
 .state-card {
   margin-top: 24px;

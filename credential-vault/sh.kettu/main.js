@@ -1,14 +1,15 @@
 // @ts-check
 /** @typedef {import('../../types').KettuToolContext} Context
+ * @typedef {{sessionId?:string|null,sessionTitle?:string,sessionAgent?:string,sessionProject?:string}} SessionMeta
  * @typedef {{id:string,kind:'login'|'api',title:string,username:string,primaryHost:string,allowedHosts:string[],authScheme:'bearer'|'header'|'basic'|'query',headerName:string,headerPrefix:string,queryParam:string,policy:'ask_first'|'auto',createdAt:number,updatedAt:number,lastUsedAt:number|null}} Credential
- * @typedef {{id:string,credentialId:string,title:string,action:string,targetHost:string,status:'pending'|'approved',expiresAt:number,sessionId?:string|null}} Approval
- * @typedef {{credentialId:string,title:string,action:string,targetHost:string,time:number,result:string}} Audit
+ * @typedef {SessionMeta & {id:string,credentialId:string,title:string,action:string,targetHost:string,status:'pending'|'approved',expiresAt:number}} Approval
+ * @typedef {SessionMeta & {credentialId:string,title:string,action:string,targetHost:string,time:number,result:string,source?:'manual'}} Audit
  * @typedef {{v:number,salt:string,nonce:string,ct:string,mac:string}} Envelope
  * @typedef {{credential_id:string,approval_id?:string,username_ref?:string,password_ref?:string,submit?:boolean}} Login
  * @typedef {{credential_id:string,approval_id?:string,url:string,method?:string,body?:string,headers_json?:string,timeout_ms?:number}} RequestArgs
  * @typedef {{query?:string,host?:string,kind?:string}} Filter
  * @typedef {{request_id?:string,kind?:'login'|'api',title?:string,allowed_hosts?:string,username?:string,auth_scheme?:Credential['authScheme'],header_name?:string,header_prefix?:string,query_param?:string,reason?:string}} IntakeArgs
- * @typedef {Pick<Credential,'id'|'kind'|'title'|'allowedHosts'|'username'|'authScheme'|'headerName'|'headerPrefix'|'queryParam'|'createdAt'> & {reason:string,status:'pending'|'fulfilled'|'declined',credentialId:string|null,expiresAt:number,sessionId?:string|null}} IntakeRequest
+ * @typedef {SessionMeta & Pick<Credential,'id'|'kind'|'title'|'allowedHosts'|'username'|'authScheme'|'headerName'|'headerPrefix'|'queryParam'|'createdAt'> & {reason:string,status:'pending'|'fulfilled'|'declined',credentialId:string|null,expiresAt:number}} IntakeRequest
  * @typedef {{type:string,id:string,intakeId?:string,decision:string,confirmed:boolean,credential:Credential,secret?:string}} Message
  */
 const call = kettu.call.bind(kettu)
@@ -128,24 +129,54 @@ function pendingRequests(v) {
   return { ready, pending, intakeRequests }
 }
 
+/** @param {string|null|undefined} session @returns {Promise<SessionMeta>} */
+async function resolveSession(session) {
+  if (!session) return {}
+  /** @type {SessionMeta} */
+  const meta = { sessionId: session }
+  const info = await call('sessions.get', session).catch(() => null)
+  if (info) {
+    const title = typeof info.title === 'string' ? info.title.trim().slice(0, 120) : ''
+    meta.sessionTitle = title || session.slice(0, 8)
+    if (typeof info.agent === 'string' && info.agent.trim()) meta.sessionAgent = info.agent.trim().slice(0, 60)
+    if (typeof info.projectName === 'string' && info.projectName.trim()) meta.sessionProject = info.projectName.trim().slice(0, 80)
+  }
+  return meta
+}
+
+/** @param {SessionMeta & { source?: 'manual' }} meta @param {boolean} zh */
+function formatSessionLabel(meta, zh) {
+  if (meta.source === 'manual') return zh ? '手动操作' : 'Manual'
+  if (!meta.sessionId && !meta.sessionTitle) return ''
+  const title = meta.sessionTitle || (zh ? `会话 ${String(meta.sessionId).slice(0, 8)}` : `Session ${String(meta.sessionId).slice(0, 8)}`)
+  const extra = [meta.sessionProject, meta.sessionAgent].filter(Boolean).join(' · ')
+  return extra ? `${title} (${extra})` : title
+}
+
 /** @param {ReturnType<typeof pendingRequests>} requests @param {string} locale
  * @returns {import('../../types').SlotItem | null} */
 function statusItem({ pending, intakeRequests }, locale) {
   const zh = locale === 'zh-CN'
   const total = pending.length + intakeRequests.length
   const intake = intakeRequests[0]
-  if (intake) return {
-    text: ((zh ? '需要录入密钥：' : 'Secret needed: ') + intake.title).slice(0, 80),
-    detail: intake.allowedHosts.join(', ').slice(0, 200),
-    value: total > 1 ? (zh ? total + ' 项待办 →' : total + ' pending →') : (zh ? '点此填写 →' : 'Enter →'),
-    tone: 'warning', icon: 'bell', open: { view: 'vault-pane', params: { intake: intake.id } }
+  if (intake) {
+    const src = formatSessionLabel(intake, zh)
+    const detail = src && intake.sessionTitle ? `${src} · ${intake.allowedHosts.join(', ')}` : intake.allowedHosts.join(', ')
+    return {
+      text: ((zh ? '需要录入密钥：' : 'Secret needed: ') + intake.title).slice(0, 80),
+      detail: detail.slice(0, 200),
+      value: total > 1 ? (zh ? total + ' 项待办 →' : total + ' pending →') : (zh ? '点此填写 →' : 'Enter →'),
+      tone: 'warning', icon: 'bell', open: { view: 'vault-pane', params: { intake: intake.id } }
+    }
   }
   const approval = pending[0]
   if (!approval) return null
   const operation = approval.action === 'login' ? (zh ? '填充登录信息' : 'Fill login') : (zh ? '发送 HTTP 请求' : 'Send HTTP request')
+  const src = formatSessionLabel(approval, zh)
+  const detail = src && approval.sessionTitle ? `${operation} · ${approval.targetHost} · ${src}` : `${operation} · ${approval.targetHost}`
   return {
     text: ((zh ? '需要审批使用：' : 'Approval needed: ') + approval.title).slice(0, 80),
-    detail: (operation + ' · ' + approval.targetHost).slice(0, 200),
+    detail: detail.slice(0, 200),
     value: total > 1 ? (zh ? total + ' 项待办 →' : total + ' pending →') : (zh ? '点此批准 →' : 'Approve →'),
     tone: 'warning', icon: 'alert', open: { view: 'vault-pane', params: { approval: approval.id } }
   }
@@ -329,21 +360,26 @@ exports.request_credential = (args, { session }) => serial(async v => {
   const minutes = Math.max(10, Number(await call('settings.get', 'approval_ttl_minutes')))
   const createdAt = Date.now()
   const expiresAt = createdAt + minutes * 60000
+  const sessionMeta = await resolveSession(session)
   v.intake.push({ id, kind, title, allowedHosts, authScheme, username: (args.username ?? '').trim().slice(0,200),
     headerName: args.header_name ?? '', headerPrefix: args.header_prefix ?? '', queryParam: args.query_param ?? '',
     reason: (args.reason ?? '').trim().slice(0,300), status: 'pending', credentialId: null, createdAt, expiresAt,
-    ...(session ? { sessionId: session } : {}) })
+    ...sessionMeta })
   await call('storage.set', 'vault_intake', v.intake)
   await refresh(v)
   await call('ui.openView', 'vault-pane', { intake: id })
   let notified = false
   if (session) {
     const zh = await call('app.locale') === 'zh-CN'
+    const src = formatSessionLabel(sessionMeta, zh)
     notified = await call('tools.call', 'post_inbox', {
       kind: 'hand_off', renderKind: 'approval', context: title,
       title: zh ? '请在安全凭证存储库录入凭证（手机端点右上角 •••）' : 'Enter a credential in Credential Vault',
-      facts: [{ label: zh ? '类型' : 'Type', value: kind === 'login' ? (zh ? '登录信息' : 'Login') : (zh ? 'API 密钥' : 'API key') },
-        { label: zh ? '允许的域名' : 'Allowed hosts', value: allowedHosts.join(', ') }]
+      facts: [
+        { label: zh ? '类型' : 'Type', value: kind === 'login' ? (zh ? '登录信息' : 'Login') : (zh ? 'API 密钥' : 'API key') },
+        { label: zh ? '允许的域名' : 'Allowed hosts', value: allowedHosts.join(', ') },
+        ...(src && sessionMeta.sessionTitle ? [{ label: zh ? '来源会话' : 'Session', value: src }] : [])
+      ]
     }, { session }).then(result => !result.failed, () => false)
   }
   return { status: 'input_required', request_id: id, expiresAt, notified }
@@ -381,17 +417,22 @@ async function authorize(v, c, action, targetHost, approvalId, session) {
   if (c.policy === 'auto') return
   const id = await random(16)
   const expiresAt = Date.now() + Number(await call('settings.get', 'approval_ttl_minutes')) * 60000
+  const sessionMeta = await resolveSession(session)
   v.approvals.push({ id, credentialId: c.id, title: c.title, action, targetHost, expiresAt, status: 'pending',
-    ...(session ? { sessionId: session } : {}) })
+    ...sessionMeta })
   await saveApprovals(v)
   await call('ui.openView', 'vault-pane', { approval: id })
   let notified = false
   if (session) {
     const zh = await call('app.locale') === 'zh-CN'
+    const src = formatSessionLabel(sessionMeta, zh)
     notified = await call('tools.call', 'post_inbox', {
       kind: 'hand_off', renderKind: 'approval', title: zh ? '请在安全凭证存储库审批（手机端点右上角 •••）' : 'Review in Credential Vault',
-      context: c.title, facts: [{ label: zh ? '域名' : 'Host', value: targetHost },
-        { label: zh ? '操作' : 'Action', value: action === 'login' ? (zh ? '登录' : 'Login') : 'HTTP' }]
+      context: c.title, facts: [
+        { label: zh ? '域名' : 'Host', value: targetHost },
+        { label: zh ? '操作' : 'Action', value: action === 'login' ? (zh ? '登录' : 'Login') : 'HTTP' },
+        ...(src && sessionMeta.sessionTitle ? [{ label: zh ? '来源会话' : 'Session', value: src }] : [])
+      ]
     }, { session }).then(result => !result.failed, () => false)
   }
   return { status: 'approval_required', request_id: id, expiresAt, notified }
@@ -412,11 +453,12 @@ async function decide(v, id, decision) {
   await saveApprovals(v)
   return notifyApproval(a, decision)
 }
-/** @param {Vault} v @param {Credential} c @param {string} action @param {string} targetHost @param {string} result */
-async function record(v, c, action, targetHost, result) {
+/** @param {Vault} v @param {Credential} c @param {string} action @param {string} targetHost @param {string} result @param {string|null} [session] */
+async function record(v, c, action, targetHost, result, session = null) {
   const time = Date.now()
   c.lastUsedAt = time
-  v.audit.unshift({ credentialId: c.id, title: c.title, action, targetHost, time, result })
+  const meta = session ? await resolveSession(session) : { source: /** @type {const} */ ('manual') }
+  v.audit.unshift({ credentialId: c.id, title: c.title, action, targetHost, time, result, ...meta })
   v.audit = v.audit.slice(0, 100)
   await call('storage.set', 'vault_audit', v.audit)
   await call('storage.set', 'vault_index', v.index)
@@ -464,10 +506,10 @@ async function fill(v, c, host, args, session) {
     }
   } catch {
     // 浏览器错误可能带有填写内容，只返回操作结果。
-    await record(v, c, 'login', host, 'failed')
+    await record(v, c, 'login', host, 'failed', session)
     return { status: 'fill_failed' }
   }
-  await record(v, c, 'login', host, 'ok')
+  await record(v, c, 'login', host, 'ok', session)
   return { status: 'ok', host }
 }
 const fillScript = `
@@ -531,13 +573,13 @@ exports.http_request = (args, { session }) => serial(async v => {
     body: args.body, timeoutMs: args.timeout_ms, redirect: 'manual' }).catch(() => null)
   if (!response) {
     // 网络错误可能包含带密钥的地址。
-    await record(v, c, 'http', host, 'failed')
+    await record(v, c, 'http', host, 'failed', session)
     return { status: 'request_failed' }
   }
   forms.sort((a,b) => b.length - a.length)
   /** @param {string} text */
   const redact = text => forms.reduce((s, token) => s.split(token).join('[REDACTED]'), text)
-  await record(v, c, 'http', host, String(response.status))
+  await record(v, c, 'http', host, String(response.status), session)
   return { status: 'ok', statusCode: response.status, body: redact(response.body),
     headers: Object.fromEntries(Object.entries(response.headers).map(([k,val]) => [redact(k), redact(val)])) }
 })
@@ -628,7 +670,8 @@ async function buildInlineCardState(v, text) {
           id: r.id, kind: r.kind, title: r.title, allowedHosts: r.allowedHosts,
           username: r.username, authScheme: r.authScheme, headerName: r.headerName,
           headerPrefix: r.headerPrefix, queryParam: r.queryParam, reason: r.reason,
-          expiresAt: r.expiresAt
+          expiresAt: r.expiresAt,
+          ...(r.sessionTitle ? { sessionTitle: r.sessionTitle, sessionAgent: r.sessionAgent, sessionProject: r.sessionProject } : {})
         },
         defaultPolicy: String(await call('settings.get', 'default_policy'))
       }
@@ -641,7 +684,10 @@ async function buildInlineCardState(v, text) {
       return {
         state: 'approval_pending',
         autoContinue: autoContinue && !!a.sessionId,
-        approval: { id: a.id, title: a.title, action: a.action, targetHost: a.targetHost, expiresAt: a.expiresAt }
+        approval: {
+          id: a.id, title: a.title, action: a.action, targetHost: a.targetHost, expiresAt: a.expiresAt,
+          ...(a.sessionTitle ? { sessionTitle: a.sessionTitle, sessionAgent: a.sessionAgent, sessionProject: a.sessionProject } : {})
+        }
       }
     }
   }
@@ -666,9 +712,11 @@ async function inlineFallbackView(v, text, zh) {
   if (card.state === 'intake_pending' && card.request) {
     const r = card.request
     const heading = r.kind === 'login' ? (zh ? '待录入登录信息' : 'Login credential needed') : (zh ? '待录入 API 密钥' : 'API key needed')
+    const src = formatSessionLabel(r, zh)
     const lines = [
       `${heading}：${r.title}`,
       `${zh ? '允许的域名' : 'Allowed hosts'}：${r.allowedHosts.join(', ')}`,
+      ...(src ? [`${zh ? '来源会话' : 'Session'}：${src}`] : []),
       ...(r.reason ? [`${zh ? '申请用途' : 'Purpose'}：${r.reason}`] : [])
     ]
     return {
@@ -683,8 +731,13 @@ async function inlineFallbackView(v, text, zh) {
   if (card.state === 'approval_pending' && card.approval) {
     const a = card.approval
     const op = a.action === 'login' ? (zh ? '填充登录信息' : 'Fill login') : (zh ? '发送 HTTP 请求' : 'Send HTTP request')
+    const src = formatSessionLabel(a, zh)
     return {
-      text: `${zh ? '待审批使用' : 'Approval required'}：${a.title}\n${op} · ${a.targetHost}`.slice(0, 500),
+      text: [
+        `${zh ? '待审批使用' : 'Approval required'}：${a.title}`,
+        `${op} · ${a.targetHost}`,
+        ...(src ? [`${zh ? '来源会话' : 'Session'}：${src}`] : [])
+      ].join('\n').slice(0, 500),
       actions: [
         { id: 'allow', label: zh ? '允许本次' : 'Allow once', primary: true },
         { id: 'auto', label: zh ? '允许并自动' : 'Always allow' },
@@ -771,6 +824,16 @@ kettu.on('ui.message', ({ view, frame, message, subject }) => serial(async v => 
         await call('ui.postMessage', { type: 'filled', status: result.status }, { frame })
         return
       }
+      case 'focus_session': {
+        const target = v.intake.find(r => r.id === m.id)?.sessionId
+          || v.approvals.find(a => a.id === m.id)?.sessionId
+          || (v.audit.some(a => a.sessionId === m.id) ? m.id : '')
+        if (!target) return
+        await call('ui.focusSession', target).catch(() => {
+          return call('ui.postMessage', { type: 'error', message: '原会话已关闭或不可访问' }, { frame })
+        })
+        return
+      }
       default: return
     }
     await call('ui.postMessage', { type: 'saved' }, { frame })
@@ -841,8 +904,10 @@ async function intakeCard(r, zh) {
       value: String(await call('settings.get', 'default_policy')),
       options: [{ value: 'ask_first', label: zh ? '每次询问' : 'Ask every time' },
         { value: 'auto', label: zh ? '自动允许' : 'Allow automatically' }] })
+  const src = formatSessionLabel(r, zh)
   return { blocks: [
-    { type: 'notice', tone: 'info', text: (r.reason ? (zh ? '申请用途：' : 'Purpose: ') + r.reason + '\n' : '') +
+    { type: 'notice', tone: 'info', text: (src ? (zh ? '来源会话：' : 'Session: ') + src + '\n' : '') +
+      (r.reason ? (zh ? '申请用途：' : 'Purpose: ') + r.reason + '\n' : '') +
       (zh ? '请核对域名。密码或密钥仅在本地加密保存，明文不会进入对话。' :
         'Check the hosts. Your secret is encrypted locally and stays out of chat.') },
     { type: 'form', id: 'intake-form', fields,
@@ -878,8 +943,9 @@ async function cardData(v, tool, zh) {
       ? (zh ? '已批准本次使用，已自动通知会话继续执行' : 'Approved. Resuming session automatically.')
       : (zh ? '已批准本次使用，可回复智能体继续' : 'Approved. Tell the agent to continue.'))
     const operation = a.action === 'login' ? (zh ? '填充登录信息' : 'Fill login') : (zh ? '发送 HTTP 请求' : 'Send HTTP request')
+    const src = formatSessionLabel(a, zh)
     return { blocks: [
-      { type: 'notice', tone: 'warning', text: [a.title, operation, a.targetHost].join(' · ') },
+      { type: 'notice', tone: 'warning', text: [a.title, operation, a.targetHost, ...(src ? [(zh ? '来源：' : 'From: ') + src] : [])].join(' · ') },
       { type: 'buttons', actions: [
         { id: 'allow', label: zh ? '允许本次' : 'Allow once', primary: true },
         { id: 'auto', label: zh ? '允许并自动' : 'Always allow' },
@@ -1032,20 +1098,30 @@ function formatCredentialSubtitle(c, zh) {
 /** @param {Vault} v @param {Audit[]} audit @param {boolean} zh @returns {import('../../types').ViewRow[]} */
 function auditRows(v, audit, zh) {
   const ids = new Set(v.index.map(c => c.id))
-  return audit.slice(0, 50).map((a, idx) => ({
-    id: `${a.time}-${idx}`,
-    title: a.title,
-    subtitle: `${a.action === 'login' ? (zh ? '登录填表' : 'Browser login') : (zh ? 'HTTP 请求' : 'HTTP request')} · ${a.targetHost}`.slice(0, 300),
-    icon: a.action === 'login' ? 'user' : 'globe',
-    badges: [{
-      text: a.result === 'ok' ? (zh ? '成功' : 'OK') : a.result === 'failed' ? (zh ? '失败' : 'Failed') : a.result.slice(0, 40),
-      tone: a.result === 'failed' ? 'danger' : 'success'
-    }],
-    since: a.time,
-    ...(ids.has(a.credentialId) ? {
-      actions: [{ id: 'detail', label: zh ? '查看凭证' : 'View credential', open: { view: 'vault-detail', params: { id: a.credentialId } } }]
-    } : {})
-  }))
+  return audit.slice(0, 50).map((a, idx) => {
+    const src = formatSessionLabel(a, zh)
+    const baseSub = `${a.action === 'login' ? (zh ? '登录填表' : 'Browser login') : (zh ? 'HTTP 请求' : 'HTTP request')} · ${a.targetHost}`
+    /** @type {import('../../types').ViewAction[]} */
+    const actions = []
+    if (ids.has(a.credentialId)) {
+      actions.push({ id: 'detail', label: zh ? '查看凭证' : 'View credential', open: { view: 'vault-detail', params: { id: a.credentialId } } })
+    }
+    if (a.sessionId) {
+      actions.push({ id: 'focus_session', label: zh ? '跳到原会话' : 'Open session', icon: 'comment' })
+    }
+    return {
+      id: `${a.time}-${idx}`,
+      title: a.title,
+      subtitle: (src ? `${baseSub}\n${zh ? '来源：' : 'From: '}${src}` : baseSub).slice(0, 300),
+      icon: a.action === 'login' ? 'user' : 'globe',
+      badges: [{
+        text: a.result === 'ok' ? (zh ? '成功' : 'OK') : a.result === 'failed' ? (zh ? '失败' : 'Failed') : a.result.slice(0, 40),
+        tone: a.result === 'failed' ? 'danger' : 'success'
+      }],
+      since: a.time,
+      ...(actions.length ? { actions } : {})
+    }
+  })
 }
 
 /** @param {Vault} v @param {string} id @param {boolean} zh @returns {Promise<import('../../types').DetailViewData>} */
@@ -1096,7 +1172,8 @@ async function detailView(v, id, zh) {
     const lines = history.map(a => {
       const op = a.action === 'login' ? (zh ? '登录填表' : 'Login') : 'HTTP'
       const res = a.result === 'ok' ? (zh ? '成功' : 'OK') : a.result === 'failed' ? (zh ? '失败' : 'Failed') : a.result
-      return `- ${formatTime(a.time)} · ${op} · \`${a.targetHost}\` · ${res}`
+      const src = formatSessionLabel(a, zh)
+      return `- ${formatTime(a.time)} · ${op} · \`${a.targetHost}\` · ${res}${src ? ` · ${src}` : ''}`
     })
     bodyParts.push((zh ? '### 最近使用记录\n\n' : '### Recent activity\n\n') + lines.join('\n'))
   }
@@ -1250,13 +1327,15 @@ async function intakeFormView(v, requestId, zh) {
       ] }
   )
   const autoContinue = await call('settings.get', 'auto_continue') !== false
+  const src = formatSessionLabel(r, zh)
   return {
     scope: [
       autoContinue && r.sessionId
         ? (zh ? '核对域名并输入密钥，保存后自动继续会话' : 'Check hosts & enter secret; session resumes automatically')
         : (zh ? '录入申请的凭证' : 'Enter requested credential'),
+      ...(src ? [(zh ? '来源：' : 'From: ') + src.slice(0, 74)] : []),
       ...(r.reason ? [r.reason.slice(0, 80)] : [])
-    ],
+    ].slice(0, 4),
     fields,
     submit: { id: 'save_intake', label: zh ? '加密保存' : 'Encrypt & Save', icon: 'lock', primary: true },
     actions: [{
@@ -1309,12 +1388,22 @@ function fallbackListView(v, params, zh) {
   const groups = []
   /** @type {import('../../types').ViewRow[]} */
   const rows = []
+  if (!params.id && !params.host && (filtered.length > 0 || requests.length > 0 || pending.length > 0 || v.audit.length > 0)) {
+    groups.push({ id: 'audit', title: zh ? '使用记录' : 'Activity' })
+    rows.push({
+      id: 'open-audit', group: 'audit', title: zh ? '使用记录' : 'Activity log', icon: 'clock',
+      end: v.audit.length ? (zh ? `${v.audit.length} 条` : String(v.audit.length)) : (zh ? '暂无' : '0'),
+      actions: [{ id: 'audit', label: zh ? '查看' : 'View', open: { view: 'vault-audit' } }]
+    })
+  }
   if (requests.length) {
     groups.push({ id: 'intake', title: zh ? '待录入凭证' : 'Credential requests', end: String(requests.length) })
     for (const r of requests) {
+      const src = formatSessionLabel(r, zh)
+      const baseSub = (zh ? '点此填写密钥 · ' : 'Tap to enter secret · ') + r.allowedHosts.join(', ')
       rows.push({
         id: r.id, group: 'intake', title: r.title, icon: 'bell',
-        subtitle: ((zh ? '点此填写密钥 · ' : 'Tap to enter secret · ') + r.allowedHosts.join(', ')).slice(0, 300),
+        subtitle: (src ? `${baseSub}\n${zh ? '来源：' : 'From: '}${src}` : baseSub).slice(0, 300),
         badges: [
           { text: zh ? '待录入' : 'Needs input', tone: 'warning' },
           { text: r.kind === 'login' ? (zh ? '登录' : 'Login') : 'API', tone: 'info' }
@@ -1331,9 +1420,11 @@ function fallbackListView(v, params, zh) {
   if (pending.length) {
     groups.push({ id: 'approval', title: zh ? '待审批' : 'Pending approvals', end: String(pending.length) })
     for (const a of pending) {
+      const src = formatSessionLabel(a, zh)
+      const baseSub = (zh ? '点此允许本次 · ' : 'Tap to allow once · ') + (a.action === 'login' ? (zh ? '登录' : 'Login') : 'HTTP') + ' · ' + a.targetHost
       rows.push({
         id: a.id, group: 'approval', title: a.title, icon: 'alert',
-        subtitle: ((zh ? '点此允许本次 · ' : 'Tap to allow once · ') + (a.action === 'login' ? (zh ? '登录' : 'Login') : 'HTTP') + ' · ' + a.targetHost).slice(0, 300),
+        subtitle: (src ? `${baseSub}\n${zh ? '来源：' : 'From: '}${src}` : baseSub).slice(0, 300),
         badges: [{ text: zh ? '待审批' : 'Pending', tone: 'warning' }],
         actions: [
           { id: 'allow', label: zh ? '允许本次' : 'Allow once', primary: true },
@@ -1355,16 +1446,6 @@ function fallbackListView(v, params, zh) {
         { id: 'detail', label: zh ? '详情' : 'Details', open: { view: 'vault-detail', params: { id: c.id } } },
         { id: 'edit', label: zh ? '编辑' : 'Edit', open: { view: 'vault-edit', params: { id: c.id } } }
       ]
-    })
-  }
-  if (!params.id && !params.host && (rows.length > 0 || v.audit.length > 0)) {
-    groups.push({ id: 'more', title: zh ? '更多' : 'More' })
-    rows.push({
-      id: 'open-audit', group: 'more', title: zh ? '使用记录' : 'Activity log', icon: 'clock',
-      subtitle: v.audit.length
-        ? (zh ? `最近 ${v.audit.length} 条调用记录` : `${v.audit.length} recent entries`)
-        : (zh ? '暂无使用记录' : 'No activity yet'),
-      actions: [{ id: 'audit', label: zh ? '查看' : 'View', open: { view: 'vault-audit' } }]
     })
   }
   /** @type {import('../../types').ViewAction[]} */
@@ -1411,7 +1492,7 @@ function fallbackListView(v, params, zh) {
         ? '点下方「新增登录」或「新增密钥」开始添加。密码仅在本机加密，AI 始终看不到明文。'
         : 'Tap New login or New API key below to add one. Secrets stay encrypted locally and hidden from AI.'
     },
-    actions
+    ...(actions.length ? { actions } : {})
   }
 }
 
@@ -1496,6 +1577,13 @@ kettu.on('view.action', ({ view, params, row, action, locale, subject, values })
       open: { view: 'vault-detail', params: { id: result.credential.id } } }
   }
   if (view === 'vault-detail') return handleDetailAction(v, params.id, action, zh)
+  if (view === 'vault-audit' && action === 'focus_session' && row) {
+    const entry = v.audit.slice(0, 50).find((a, idx) => `${a.time}-${idx}` === row)
+    if (!entry?.sessionId) return { error: zh ? '该记录没有关联会话' : 'No session linked to this record' }
+    const ok = await call('ui.focusSession', entry.sessionId).then(() => true, () => false)
+    if (!ok) return { error: zh ? '原会话已关闭或不可访问' : 'Session is no longer available' }
+    return
+  }
   if (view === 'vault-fallback') {
     if (action === 'decline_intake' && row) {
       const resumed = await declineIntake(v, row)

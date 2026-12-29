@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "credential-vault",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Encrypted vault for logins and API keys, hidden from AI",
   "locales": {
     "zh-CN": {
@@ -57,6 +57,7 @@
         "tools",
         "browser.control",
         "network:*",
+        "sessions.summary",
         "sessions.control"
       ],
       "settings": [
