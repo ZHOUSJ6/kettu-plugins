@@ -41,7 +41,6 @@ const COPY = {
     approvedHint: '可以直接回复「继续」执行操作。',
     approvedAutoHint: '已自动通知会话继续执行操作。',
     declinedTitle: '已拒绝录入请求',
-    declinedAutoHint: '已通知会话停止需要该凭证的操作。',
     expiredTitle: '该请求已处理或已过期',
     needsSetupTitle: '请先设置主密钥',
     needsSetupHint: '在安全凭证存储库插件设置中配置主密钥后即可录入。',
@@ -90,7 +89,6 @@ const COPY = {
     approvedHint: 'Tell the agent to continue.',
     approvedAutoHint: 'Resuming the session automatically.',
     declinedTitle: 'Credential request declined',
-    declinedAutoHint: 'Notified the session that this request was declined.',
     expiredTitle: 'Request handled or expired',
     needsSetupTitle: 'Set your master key first',
     needsSetupHint: 'Configure a master key in Credential Vault plugin settings.',
@@ -547,7 +545,7 @@ function render() {
   } else if (card.state === 'approved') {
     node = renderStatus('success', 'check', c.approvedTitle, card.autoContinue ? c.approvedAutoHint : c.approvedHint)
   } else if (card.state === 'declined') {
-    node = renderStatus('neutral', 'lock', c.declinedTitle, card.autoContinue ? c.declinedAutoHint : '')
+    node = renderStatus('neutral', 'lock', c.declinedTitle, '')
   } else if (card.state === 'expired') {
     node = renderStatus('warning', 'alert', c.expiredTitle, '', true)
   } else {

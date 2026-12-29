@@ -113,9 +113,7 @@ test('审批只能由界面通过，绑定域名和凭证，并发重试只能�
   assert.deepEqual(p.opened.at(-1).params, { approval: first.request_id })
   assert.deepEqual(p.items.get('vault-status').open, { view: 'vault-pane', params: { approval: first.request_id } })
   assert.ok(p.refreshes.length)
-  assert.equal(p.toolCalls[0].name, 'post_inbox')
-  assert.equal(p.toolCalls[0].input.renderKind, 'approval')
-  assert.equal(p.toolCalls[0].options.session, 'session1')
+  assert.equal(p.toolCalls.length, 0)
   const args = { approval_id: first.request_id }
   assert.equal((await request(p, id, { approval_id: 'fake' })).status, 'approval_invalid')
   assert.equal((await request(p, id, args)).status, 'approval_invalid')
@@ -130,11 +128,11 @@ test('审批只能由界面通过，绑定域名和凭证，并发重试只能�
   assert.equal((await request(p,id,args)).status, 'approval_invalid')
 })
 
-test('提醒失败仍可审批，拒绝、过期与自动允许', async () => {
-  const p = vault({ settings: { approval_ttl_minutes: 1 }, toolsCall: () => { throw Error('offline') } })
+test('拒绝、过期与自动允许，不向收件箱残留待办', async () => {
+  const p = vault({ settings: { approval_ttl_minutes: 1 } })
   const id = await add(p, { ...api, policy: 'ask_first' })
   const first = await request(p,id,{}, { session: 's' })
-  assert.equal(first.notified, false)
+  assert.equal(first.status, 'approval_required')
   await approve(p,first.request_id,'deny')
   assert.equal((await request(p,id,{ approval_id:first.request_id })).status, 'approval_invalid')
   const second = await request(p,id)
@@ -147,7 +145,7 @@ test('提醒失败仍可审批，拒绝、过期与自动允许', async () => {
   assert.equal((await request(p,id,{ approval_id:third.request_id })).status,'ok')
   assert.equal((await request(p,id,{ approval_id:third.request_id })).status,'approval_invalid')
   assert.equal((await request(p,id)).status,'ok')
-  assert.equal(p.toolCalls.length, 1)
+  assert.equal(p.toolCalls.length, 0)
 })
 
 for (const authScheme of ['bearer','basic','header','query']) {
@@ -287,19 +285,14 @@ test('录入申请与审批合并计数，保存采用用户选择，回查仅�
   await request(p, id)
   const result = await intake(p, suggestion, { session: 'bot' })
   const { request_id, expiresAt } = result
-  assert.deepEqual(result, { status: 'input_required', request_id, expiresAt, notified: true })
+  assert.deepEqual(result, { status: 'input_required', request_id, expiresAt })
   assert.equal(expiresAt, p.clock.now + 600000)
   assert.equal(p.badges.get('vault'), 2)
   assert.equal(p.opened.length, 2)
   assert.equal(p.opened.at(-1).view, 'vault-pane')
   assert.deepEqual(p.opened.at(-1).params, { intake: request_id })
   assert.deepEqual(p.items.get('vault-status').open, { view: 'vault-pane', params: { intake: request_id } })
-  const inbox = p.toolCalls.at(-1)
-  assert.equal(inbox.name, 'post_inbox')
-  assert.equal(inbox.options.session, 'bot')
-  assert.equal(inbox.input.kind, 'hand_off')
-  assert.equal(inbox.input.renderKind, 'approval')
-  assert.equal(inbox.input.facts[1].value, 'bots.qq.com, *.example.com')
+  assert.equal(p.toolCalls.length, 0)
   assert.deepEqual(state(p).intakeRequests, [{
     id: request_id, kind: 'api', title: 'Bot', allowedHosts: [host, '*.example.com'], username: 'test',
     authScheme: 'header', headerName: 'X-Token', headerPrefix: 'Key ', queryParam: '', reason: 'sync',
@@ -323,10 +316,10 @@ test('录入申请与审批合并计数，保存采用用户选择，回查仅�
   assert.equal((await lookup(p, request_id)).status, 'fulfilled')
 })
 
-test('通知失败不阻断录入，界面拒绝后保留一小时', async () => {
-  const p = vault({ toolsCall: () => { throw Error('offline') } })
-  const { request_id, notified } = await intake(p, suggestion, { session: 'bot' })
-  assert.equal(notified, false)
+test('界面拒绝后保留一小时且不发收件箱通知', async () => {
+  const p = vault()
+  const { request_id } = await intake(p, suggestion, { session: 'bot' })
+  assert.equal(p.toolCalls.length, 0)
   await p.advance(1000)
   await ui(p, { type: 'decline_intake', id: request_id })
   assert.ok(!p.badges.has('vault'))
@@ -339,8 +332,7 @@ test('通知失败不阻断录入，界面拒绝后保留一小时', async () =>
 test('审批先到期，录入到期清除角标，过期一小时后移除', async () => {
   const p = vault()
   await request(p, await add(p, { ...api, policy: 'ask_first' }))
-  const { request_id, notified } = await intake(p)
-  assert.equal(notified, false)
+  const { request_id } = await intake(p)
   assert.equal(p.toolCalls.length, 0)
   await p.advance(300000)
   assert.equal(p.badges.get('vault'), 1)
@@ -824,14 +816,20 @@ test('保存或审批后自动通知原会话继续，不含明文且可由开�
   assert.ok(sent[1].text.includes(approvalId))
   assert.ok(!sent[1].text.includes(secret))
 
-  // 拒绝录入后也通知原会话停止
+  // 拒绝录入或拒绝审批均不唤醒原会话，避免误触发旧对话
   const { request_id: declineId } = await intake(p, suggestion, { session: 'sess-a' })
   const declineRes = await p.hook('view.action', {
     view: 'vault-fallback', params: {}, locale: 'zh-CN', row: declineId, action: 'decline_intake'
   })
-  assert.match(declineRes.notice, /已通知原会话/)
-  assert.equal(sent.length, 3)
-  assert.ok(sent[2].text.includes(declineId))
+  assert.equal(declineRes.notice, '已拒绝录入')
+  assert.equal(sent.length, 2)
+
+  const { request_id: denyApprovalId } = await request(p, savedId, {}, { session: 'sess-a' })
+  const denyRes = await p.hook('view.action', {
+    view: 'vault-fallback', params: {}, locale: 'zh-CN', row: denyApprovalId, action: 'deny'
+  })
+  assert.equal(denyRes.notice, '已拒绝')
+  assert.equal(sent.length, 2)
 
   // 关闭 auto_continue 后不再自动发送会话消息
   const pOff = vault({
@@ -846,7 +844,7 @@ test('保存或审批后自动通知原会话继续，不含明文且可由开�
     values: { title: 'Manual API', allowed_hosts: host, auth_scheme: 'header',
       header_name: 'X-Token', header_prefix: 'Key ', secret, policy: 'auto' }
   })
-  assert.equal(sent.length, 3)
+  assert.equal(sent.length, 2)
 })
 
 test('使用记录与审批/录入卡片显示来源会话并支持点击跳回会话', async () => {
@@ -856,13 +854,13 @@ test('使用记录与审批/录入卡片显示来源会话并支持点击跳回�
   const vp = vault({ locale: 'zh-CN', sessions: [s] })
   const id = await add(vp, { ...api, policy: 'ask_first' })
 
-  // 1. 审批请求携带来源会话，显示在状态条、收件箱、降级列表、内联卡片和会话卡片中
+  // 1. 审批请求携带来源会话，显示在状态条、降级列表、内联卡片和会话卡片中（且不写入收件箱）
   const approval = await request(vp, id, {}, { session: s.id })
   assert.equal(state(vp).pending[0].sessionTitle, '排查线上接口')
   assert.equal(state(vp).pending[0].sessionProject, 'billing')
   assert.equal(state(vp).pending[0].sessionAgent, 'claude')
   assert.match(vp.items.get('vault-status').detail, /排查线上接口/)
-  assert.ok(vp.toolCalls.at(-1).input.facts.some(f => f.label === '来源会话' && f.value.includes('排查线上接口')))
+  assert.equal(vp.toolCalls.length, 0)
 
   const fb = await vp.hook('view.data', { view: 'vault-fallback', params: {}, locale: 'zh-CN' })
   const pendingRow = fb.rows.find(r => r.group === 'approval')
